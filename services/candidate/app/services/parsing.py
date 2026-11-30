@@ -46,3 +46,17 @@ async def parse_resume(resume_id: uuid.UUID) -> str:
             return "skipped"  # another run finished first
     log.info("resume %s of candidate %s parsed", resume_id, candidate_id)
     return "parsed"
+
+
+async def resume_text(resume_id: uuid.UUID) -> dict | None:
+    """The text of a PARSED resume, for the semantic index (Phase 15). Read again from the file: the text is
+    not stored (only the parsed facts are), and it must not travel through a workflow history.
+    None = unknown resume or not parsed."""
+    async with session_scope() as session:
+        resume = await repo.get_resume(session, resume_id)
+        if resume is None or resume.status != ResumeStatus.PARSED:
+            return None
+        key, content_type, candidate_id = resume.object_key, resume.content_type, resume.candidate_id
+    data = await files.get(key)
+    text = await asyncio.to_thread(extract_text, data, content_type)
+    return {"resume_id": str(resume_id), "candidate_id": str(candidate_id), "text": text}

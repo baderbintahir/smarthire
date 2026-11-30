@@ -37,3 +37,4 @@ tests/load/.results/
 
 # Working notes and AI prompts; decisions are recorded in docs/implementation-plan.md (Appendix F)
 docs/review/
+.cache/

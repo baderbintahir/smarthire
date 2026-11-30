@@ -101,11 +101,11 @@ Update this as steps finish. Mark `[x]` only when "Done when" is verified.
 - [ ] Phase 14 Reliability + load tests (tag v0.1-core): [x] 14.1 failure-path review · [x] 14.2 breakers + APISIX checks · [x] 14.3 backpressure · [x] 14.3b retention jobs · [x] 14.4 load test · [x] 14.5 chaos · [ ] 14.6 checkpoint (doc written; needs the user's screenshots, then tag v0.1-core)
 - [x] Phase 14R Review 1 changes (design v1.2, docs/architecture.html): [x] R0 plan sync · [x] R1 identity schema expand · [x] R2 chassis roles · [x] R3 identity roles/profile/events · [x] R4 refresh sessions in Redis · [x] R5 candidate · [x] R6 application · [x] R7 job/analytics/bff · [x] R8 contract migration · [x] R9 e2e + Postman
 - [x] Phase 14T Temporal replaces Kafka and Celery via an orchestrator (design v2.0 + v2.1): [x] T0 plan · [x] T1 spike · [x] T2 chassis · [x] T3 orchestrator service · [x] T4 analytics facts · [x] T5 SendEmailWorkflow · [x] T6 identity · [x] T7 resumes · [x] T8 jobs · [x] T9 applications · [x] T10 remove old path · [x] T11 e2e + docs
-- [ ] Phase 15 Semantic index
+- [x] Phase 15 Semantic index (on branch `part-b`, design v2.1): [x] 15.1 qdrant + scaffold · [x] 15.2 embedding provider · [x] 15.3 job vector saga step · [x] 15.4 resume vector step · [x] 15.5 search APIs · [x] 15.6 semantic score (semantic_index 17, scoring 15, candidate 85, orchestrator 33, gateway 14, workflows e2e 14)
 - [ ] Phase 16 AI assistant
 - [ ] Phase 17 Testing, docs, polish (tag v1.0)
 
-**Next step:** wait for the user's next design change. Still open: 14.6 (screenshots, tag v0.1-core). Part B comes after 14T (its semantic index plugs into the v2.0 workflows instead of Kafka) on branch `part-b` (its 15.1 work is in `git stash` on part-b: `git checkout part-b && git stash pop`).
+**Next step:** Phase 16 (AI assistant) on branch `part-b`: needs the user's choice of LLM provider and an API key in `.env` first. Still open: 14.6 (screenshots, tag v0.1-core).
 
 ## Decisions & notes
 (Append facts future sessions need that aren't obvious from the code, e.g.
@@ -831,3 +831,23 @@ chosen library variants, deviations from the plan, ports changed, known TODOs.)
   is_password_correct, is_commit_accepted, is_call_allowed ...); vague helpers renamed (publishing.workflow_view /
   finish_publishing, job_replica.get_if_owned_by, structured_jobs.get_latest_version). Live: migrations applied to the dev
   DB, all unit suites + `make test-workflows` (13) pass.
+- PART B / PHASE 15 (2026-11-30, branch `part-b`, fast-forwarded to main at 20d66bc; the old 15.1 stash was restored
+  into the working tree and is superseded, `git stash drop` it once part-b is committed). semantic_index: port 8009,
+  Qdrant `qdrant/qdrant:v1.20.0` (127.0.0.1:6333, volume qdrantdata), NO Postgres. Layout: api/{internal,semantic}.py,
+  services/{embedding,indexing,search}.py, repositories/{vectors,peers}.py, domain/text.py (job_text, chunks 1000/200).
+  Embedder (EMBEDDING_PROVIDER): `local` = fastembed all-MiniLM-L6-v2 (384, ONNX, no torch; DEVIATION from the plan's
+  sentence-transformers: smaller image), model cached in volume `embeddingmodels` at /models (Dockerfile creates /models
+  owned by the app user AND sets HF_HOME=/models/huggingface: without both the download fails with EACCES), `api` =
+  OpenAI-compatible /embeddings, `hash` = tests. Steps (orchestrator, service `semantic`): index_job_vector (PUT
+  /internal/job-vectors/{job}/{version}, before mark_ready; deletes versions < this), delete_job_vector (compensation,
+  before delete_structured_job), close_job_vectors (JobClosingWorkflow), index_resume (PUT /internal/resume-vectors/{id},
+  after parse_resume, give_up_after 1 h -> "PARSED_NOT_INDEXED"). Resume text from Candidate's NEW internal read GET
+  /internal/resumes/{id}/text (re-extracted from MinIO; text never in workflow histories); resume order = uploaded_ms
+  (UUIDv7 time), older resumes deleted, a late older one is skipped ("superseded"). Public (gateway /api/semantic/*,
+  authenticated): POST /semantic/search (RECRUITER; applicants via Application's board with the caller's token = the
+  permission check) and POST /semantic/retrieve (filters from the TOKEN: jobs READY only; resumes CANDIDATE own only).
+  DEVIATIONS: plan's path /search/semantic -> /semantic/search; plan's internal /retrieve with caller-passed filters ->
+  user-token /semantic/retrieve with service-chosen filters. Scoring: GET /internal/similarity (no auth, network read)
+  -> score = 0.8 rule + 0.2 x 100 x similarity (SEMANTIC_WEIGHT); missing/down -> rule score alone. No workflow was
+  running when the steps were added (checked with `temporal workflow list`); otherwise use workflow.patched().
+  Removed a duplicate `bff` route from apisix.yaml.

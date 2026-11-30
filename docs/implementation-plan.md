@@ -1017,35 +1017,44 @@ Contract migrations drop `outbox` and `processed_events` in every schema; remove
 
 **Concepts to learn first:** embeddings; cosine similarity; vector databases; metadata filtering; chunking.
 
+**Design v2.1 fit.** The semantic index is a plain HTTP service like the others: it has no Temporal code and reads
+no topics. Vectors are written by **orchestrator workflow steps** that call its `/internal/*` endpoints (service
+token + `Idempotency-Key`). Public reads go through the gateway with the user's token.
+
 ### Step 15.1 — Add Qdrant and scaffold the service
-Add Qdrant to Compose. Scaffold `services/semantic_index`. Create collections `jobs` and `resumes` with the point IDs, payload fields, and payload indexes from **Appendix E.12**.
+Add Qdrant to Compose (`qdrant/qdrant:v1.20.0`, 127.0.0.1:6333, volume `qdrantdata`). Scaffold `services/semantic_index` (port 8009, no Postgres). At startup, create the collections `jobs` and `resumes` with the vector size of the configured model, COSINE distance and the payload indexes from **Appendix E.12**. This is repeat-safe; a collection built with another vector size stops startup.
 
 ### Step 15.2 — Embedding provider abstraction
-> **Prompt:** "Create an EmbeddingProvider interface with two implementations: local sentence-transformers (all-MiniLM-L6-v2) and an API provider. Choose via config. Explain embedding dimensions and why the collection size must match the model."
+An `Embedder` interface (`size`, `embed(texts)`), chosen by `EMBEDDING_PROVIDER`:
+- `local` (default): all-MiniLM-L6-v2 (384 dimensions) via **fastembed** (ONNX Runtime, no PyTorch). The model is downloaded once into the `embeddingmodels` volume.
+- `api`: any OpenAI-compatible `/embeddings` endpoint.
+- `hash`: a deterministic stand-in for tests.
 
-Start with the local model (free, no API key).
+Explain embedding dimensions, and why the collection size must match the model.
 
 ### Step 15.3 — Job embedding as a saga step
-- Activities on `semantic-tq`: `embed_and_index_job(job_id, version)` (reads the structured job from Enrichment, builds the text, upserts the vector) and `delete_job_vector(job_id, version)` (compensation).
-- Add the step to `JobPublishingWorkflow` **before** `mark_ready`, and its compensation before `delete_structured_job`.
+- `PUT /internal/job-vectors/{job_id}/{version}` (`index_job_vector`): the job text (title, skills, description) arrives in the request. It writes one point per (job, version) and deletes OLDER versions only (`version <` this one), so a late, older workflow never removes a newer vector.
+- `DELETE /internal/job-vectors/{job_id}/{version}` (`delete_job_vector`): the compensation. `POST /internal/job-vectors/{job_id}/close`: `JobClosingWorkflow` marks the vectors CLOSED.
+- `JobPublishingWorkflow`: `build_structured_job` → **`index_job_vector`** → `mark_ready`. On failure, the compensations run in reverse order: `delete_job_vector`, then `delete_structured_job`.
 
-**Done when:** a job is READY only after its vector exists; failing the embedding step compensates both the vector and the structured document.
+**Done when:** a job is READY only after its vector exists; failing a later step compensates both the vector and the structured document.
 
-**Commit:** `feat(semantic): add job embedding to publishing saga`
-
-### Step 15.4 — Resume embedding from events
-Consume `ResumeParsed`, build text from the parsed data, upsert into `resumes`. Idempotent by `(candidate_id, resume_id)`.
-
-**Commit:** `feat(semantic): index resumes from events`
+### Step 15.4 — Resume embedding as a workflow step
+- `ResumeProcessingWorkflow`: `parse_resume` → **`index_resume`** (`PUT /internal/resume-vectors/{resume_id}`). The step gives up after 1 h and ends `PARSED_NOT_INDEXED` (search only; applying and scoring don't need it).
+- The text is read from Candidate's NEW internal read `GET /internal/resumes/{id}/text`, which extracts it again from the file, so the text never travels through a workflow history. It is cut into overlapping chunks (about 1000 characters, 200 overlap), one point each.
+- Only the candidate's newest resume stays: resumes are ordered by the time inside their UUIDv7 (`uploaded_ms`). Older ones are deleted, and an older upload finishing late is skipped (`superseded`).
 
 ### Step 15.5 — Search and retrieval APIs
-- `POST /search/semantic` (recruiter): find candidates matching a job or free text, filtered to applicants of the recruiter's jobs where relevant.
-- `POST /retrieve` (internal, service token): top-k with **mandatory filters** passed by the caller (candidate_id or recruiter_id). Reject requests without a filter.
+Gateway route `/api/semantic/*` (authenticated) → `/semantic/*`:
+- `POST /semantic/search` (RECRUITER): `{job_id, query?, limit}` ranks the job's applicants by their best resume chunk. Applicants come from Application's `GET /jobs/{id}/applications` with the caller's token, and Application's owner check (404 for anyone else) is the permission check.
+- `POST /semantic/retrieve` (any signed-in user; context for the Phase 16 assistant): `{collection, query, limit}`. **The filters come from the token, never from the request:** `jobs` returns READY jobs only; `resumes` is CANDIDATE only and returns their own `candidate_id` (403 for others).
 
 ### Step 15.6 — Semantic score in the Scoring Service
-Add a semantic similarity component (resume vector vs job vector) to the score with a configurable weight, keeping the rule-based breakdown for explanations.
+Scoring asks `GET /internal/similarity?job_id&candidate_id` (best resume chunk vs the newest job vector, 0..1). Final score = `(1 - w) x rule score + w x 100 x similarity`, with `SEMANTIC_WEIGHT` w = 0.2. `rule_score`, `semantic_score` and the rule breakdown are kept for explanations. The similarity is optional: if the vectors are missing or the index is down, the rule score counts alone. Scoring never waits for or fails on it.
 
-**Commit:** `feat: add semantic search, retrieval, and semantic scoring`
+**Done when:** the workflow e2e test ranks a Python developer above a designer for a Python job via the gateway; another recruiter gets 404; a candidate retrieves only their own resume; scores include the semantic part. **Break it:** stop `semantic_index` and publish a job. `index_job_vector` retries, then after 60 s the job is FAILED and its structured document is compensated.
+
+**Commit:** `feat(semantic): semantic index service, workflow steps, search APIs and semantic scoring (Phase 15)`
 
 ---
 
@@ -1059,8 +1068,8 @@ Add a semantic similarity component (resume vector vs job vector) to the score w
 | Path | When | How |
 | --- | --- | --- |
 | **Online** | A user is waiting for an answer | SSE streaming (Steps 16.1, 16.5); retrieval only, no heavy work; strict LLM timeout + circuit breaker |
-| **Offline: background jobs** | Work too big to wait for (rank 400 applicants) | 202 + job id; Temporal workflow in batches (Step 16.6); client polls |
-| **Offline: prepared ahead** | Make online answers fast | Embeddings computed when data changes (Phase 15: publishing saga, `ResumeParsed` consumer), never at question time |
+| **Offline: background jobs** | Work too big to wait for (rank 400 applicants) | 202 + job id; an orchestrator workflow in batches (Step 16.6, design v2.1); client polls |
+| **Offline: prepared ahead** | Make online answers fast | Embeddings computed when data changes (Phase 15: workflow steps `index_job_vector`, `index_resume`), never at question time |
 | **Degraded** | LLM provider down | Breaker opens: fail fast with 503 + clear message; fall back to non-LLM answers where possible (e.g. ranking explained from the Scoring breakdown); hiring flows unaffected |
 
 ### Step 16.1 — Scaffold and LLM client
@@ -1076,7 +1085,7 @@ Implement tools as plain async functions that call services with the **user's to
 - `get_applicants(job_id)` (recruiter only)
 - `get_candidate_profile(candidate_id)`
 - `get_score(application_id)`
-- `semantic_retrieve(query, filters)`
+- `semantic_retrieve(collection, query)`: `POST /semantic/retrieve` (Phase 15). The semantic index applies the filters from the token itself
 
 Every tool enforces filters from the JWT (candidate_id for candidates, recruiter_id for recruiters), never from the user's message.
 
@@ -1092,7 +1101,7 @@ Intents: fit check, application improvement, requirement explanation. Context: t
 ### Step 16.5 — Endpoints and conversation storage
 - `POST /assistant/recruiter` and `POST /assistant/candidate`: SSE streaming responses.
 - Store conversations and messages in the separate `conversations` and `messages` collections from **Appendix E.11** (no unbounded arrays).
-- After each answer, add `AssistantQueryCompleted` (user role, intent, tokens, latency) to the outbox.
+- After each answer, record the `AssistantQueryCompleted` fact (user role, intent, tokens, latency) through Analytics' `POST /internal/facts` (design v2.0: no outbox). Because nobody else reacts to it, a direct internal call is enough.
 
 ### Step 16.6 — Long-running assistant jobs
 `POST /assistant/jobs` (for example, "rank all 400 applicants for job X") returns 202 + job_id and runs as a Temporal workflow (batching scoring and summarization). `GET /assistant/jobs/{id}` returns progress and results.
@@ -1110,14 +1119,13 @@ Intents: fit check, application improvement, requirement explanation. Context: t
 # Phase 17 — Testing, documentation, and final polish (2 days)
 
 ### Step 17.1 — Contract tests
-- CI script checks every schema change against Schema Registry compatibility.
-- Consumer tests validate sample events against the registered schemas.
+- Contract tests for the internal API: each orchestrator step's request and response shape is checked against the owning service (design v2.1 has no Schema Registry).
 
 ### Step 17.2 — End-to-end tests
 In `tests/e2e/`: recruiter registers → creates and publishes a job → candidate registers → uploads resume → applies → application reaches SCREENING with a score → email in Mailpit → metrics updated → assistant answers a fit question.
 
 ### Step 17.3 — README
-Include: overview, architecture diagram, how to run (`make up`), service list with ports, how to run tests, how to view Jaeger, Grafana, Temporal UI, Kafka UI, Mailpit, and the main design decisions.
+Include: overview, architecture diagram, how to run (`make up`), service list with ports, how to run tests, how to view Jaeger, Grafana, Temporal UI, Qdrant dashboard, Mailpit, and the main design decisions.
 
 ### Step 17.4 — Final review with Claude
 Ask Claude to review the whole repository against `CLAUDE.md`'s architecture rules and list violations. Fix them.
@@ -1183,7 +1191,7 @@ Services start actions with `POST /actions/{action}` on the orchestrator; every 
 | Task queue | Worker lives in | Runs |
 | --- | --- | --- |
 | orchestrator-tq | orchestrator (2 replicas) | every workflow; the one activity `call_service` (an HTTP call to a service's /internal/* endpoint) |
-| semantic-tq, assistant-tq | (Part B) | to be decided: under v2.1 these become orchestrator steps calling the services' internal endpoints |
+| (none for Part B) | | Phase 15's steps are orchestrator steps (`index_job_vector`, `delete_job_vector`, `close_job_vectors`, `index_resume`) on orchestrator-tq; Phase 16's long jobs will be orchestrator workflows too |
 
 # Appendix C — Reusable prompts for Claude
 
@@ -1633,10 +1641,10 @@ assistant_jobs: { _id, user_id, kind, params, status, progress, result, created_
 
 | Collection | Point ID | Payload | Payload indexes |
 | --- | --- | --- | --- |
-| `jobs` | UUID derived from `job_id + version` | job_id, version, recruiter_id, status, skills | job_id, recruiter_id, status |
-| `resumes` | UUID derived from `resume_id` | resume_id, candidate_id, skills | candidate_id |
+| `jobs` | uuid5 of `("job", job_id, version)` | job_id, version, recruiter_id, status (READY/CLOSED), title, skills, text | job_id, recruiter_id, status |
+| `resumes` | uuid5 of `("resume", resume_id, chunk_no)`: one point per chunk | candidate_id, resume_id, chunk_no, uploaded_ms, text | candidate_id |
 
-Vector size must match the embedding model (384 for all-MiniLM-L6-v2). Retrieval always includes a filter on `candidate_id` or `recruiter_id`; the payload indexes keep those filters fast and enforce data isolation.
+Vector size must match the embedding model (384 for all-MiniLM-L6-v2), with COSINE distance. Point ids are DERIVED from the data, so a repeated workflow step overwrites a point instead of adding one. Only the newest version of a job and the newest resume of a candidate are kept, and deletes use `<` (older) filters so out-of-order steps never remove newer data. Every search carries a filter chosen by the service (READY jobs; the token's `candidate_id`; a job's applicants from Application): the payload indexes keep those filters fast and enforce data isolation.
 
 ## E.13 Redis keys
 

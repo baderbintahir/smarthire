@@ -37,6 +37,9 @@ class Fakes:
         self.enrichment_down: set[str] = set()  # job ids whose enrichment always fails
         self.ready_answer: dict[str, httpx.Response] = {}  # job id -> forced answer to /ready
         self.closed_replicas: list[str] = []
+        self.vectors: set[tuple[str, int]] = set()  # Phase 15: semantic index
+        self.deleted_vectors: list[tuple[str, int]] = []
+        self.closed_vectors: list[str] = []
 
     def job(self, status="DRAFT") -> str:
         job_id = str(uuid.uuid4())
@@ -75,6 +78,15 @@ class Fakes:
                 return ERR(500, "INTERNAL_ERROR")
             self.structured.add((body["job_id"], body["version"]))
             return httpx.Response(200, json={"skills": ["kafka"]})
+        if host == "semantic":
+            if path.endswith("/close"):
+                self.closed_vectors.append(parts[3])
+                return httpx.Response(200, json={"status": "CLOSED"})
+            if request.method == "DELETE":
+                self.deleted_vectors.append((parts[3], int(parts[4])))
+                return httpx.Response(204)
+            self.vectors.add((parts[3], int(parts[4])))
+            return httpx.Response(200, json={"job_id": parts[3], "version": int(parts[4])})
         if host == "application":
             if path.endswith("/close"):
                 self.closed_replicas.append(parts[3])
@@ -103,7 +115,8 @@ async def setup():
     env = await WorkflowEnvironment.start_local(data_converter=encrypted_converter(os.urandom(32)))
     fakes = Fakes()
     signer = ServiceTokenSigner(rsa.generate_private_key(public_exponent=65537, key_size=2048))
-    urls = {name: f"http://{name}" for name in ("job", "enrichment", "application", "analytics", "identity", "notification")}
+    urls = {name: f"http://{name}" for name in ("job", "enrichment", "application", "analytics", "identity", "notification",
+                                                     "semantic")}
     steps = ServiceSteps(urls, signer, httpx.AsyncClient(transport=httpx.MockTransport(fakes.handler)))
     settings = Settings(service_name="orchestrator", task_queue=TASK_QUEUE, temporal_enabled=False)
     async with Worker(env.client, task_queue=TASK_QUEUE, workflows=WORKFLOWS, activities=[steps.call_service]):
@@ -128,7 +141,7 @@ async def test_publish_makes_the_job_ready_everywhere(setup):
     assert r.status_code == 200 and r.json()["result"]["status"] == "PROCESSING"  # the caller's 202
     assert result == "READY"
     assert fakes.replica[job_id] == ["PROCESSING", "READY"]  # nobody applied while it was processing
-    assert (job_id, 2) in fakes.structured
+    assert (job_id, 2) in fakes.structured and (job_id, 2) in fakes.vectors  # searchable before READY
     assert fakes.fact("JobReady", job_id)["data"] == {"job_id": job_id, "title": "SRE", "version": 3}
     email = f"email-publish-{job_id}-v1-JOB_READY"
     assert await temporal.get_workflow_handle(email).result() == "SENT"
@@ -144,7 +157,8 @@ async def test_failures_end_in_failed_with_compensation(setup):
     (_, first), (_, second) = await asyncio.gather(publish(client, temporal, no_enrichment),
                                                    publish(client, temporal, no_ready))
     assert first == "FAILED" and second == "FAILED"
-    assert fakes.deleted == [(no_ready, 2)]  # only the one whose document was stored
+    assert fakes.deleted == [(no_ready, 2)]  # only the one whose document was stored...
+    assert fakes.deleted_vectors == [(no_ready, 2)]  # ...and whose vector was written
     assert fakes.replica[no_enrichment] == ["PROCESSING", "FAILED"]
     assert fakes.fact("JobPublishFailed", no_ready) is not None
     email = f"email-publish-{no_ready}-v1-JOB_PUBLISH_FAILED"
@@ -179,3 +193,4 @@ async def test_close_closes_the_applications(setup):
     assert r.status_code == 200 and r.json()["result"]["status"] == "CLOSED"
     assert await temporal.get_workflow_handle(f"close-{job_id}").result() == "DONE"
     assert fakes.closed_replicas == [job_id]
+    assert fakes.closed_vectors == [job_id]  # leaves semantic retrieval

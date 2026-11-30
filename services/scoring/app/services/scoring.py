@@ -10,7 +10,7 @@ Idempotent: the score is upserted by application id, so a repeated step keeps on
 import httpx
 from smarthire_common.errors import AppError, ServiceUnavailableError
 
-from app.domain.scoring import score
+from app.domain.scoring import combine, score
 from app.repositories import peers, scores
 
 
@@ -19,7 +19,7 @@ def _cannot(reason: str) -> AppError:
 
 
 async def score_application(application_id: str, candidate_id: str, job_id: str,
-                            min_experience_years: float | None = None) -> dict:
+                            min_experience_years: float | None = None, *, semantic_weight: float = 0.2) -> dict:
     try:
         facts = await peers.candidate_facts(candidate_id)
         resume = (facts or {}).get("resume")
@@ -40,7 +40,11 @@ async def score_application(application_id: str, candidate_id: str, job_id: str,
     result = score(job_skills=job["skills"], required_skills=job.get("required_skills", []),
                    candidate_skills=parsed["skills"], min_experience_years=min_experience_years,
                    candidate_years=max(years) if years else None)
-    await scores.is_first_score_saved(application_id, {"job_id": job_id, "candidate_id": candidate_id, "score": result["score"],
-                                       "rule_score": result["score"], "semantic_score": None,  # Phase 15
+    rule_score = result["score"]
+    final, semantic = combine(rule_score, await peers.similarity(job_id, candidate_id), semantic_weight)
+    result = {"score": final, "breakdown": {**result["breakdown"], "rule_score": rule_score, "semantic_score": semantic,
+                                            "semantic_weight": semantic_weight if semantic is not None else 0.0}}
+    await scores.is_first_score_saved(application_id, {"job_id": job_id, "candidate_id": candidate_id, "score": final,
+                                       "rule_score": rule_score, "semantic_score": semantic,
                                        "breakdown": result["breakdown"]})
     return result

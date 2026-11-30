@@ -39,7 +39,7 @@ def create_app(settings: Settings | None = None, *, peer_transport=None,
     async def lifespan(app: FastAPI):
         init_mongo(settings.mongo_url, settings.mongo_database)
         await scores.ensure_indexes()
-        peers.init_peers(settings.candidate_url, settings.enrichment_url, transport=peer_transport)
+        peers.init_peers(settings.candidate_url, settings.enrichment_url, settings.semantic_url, transport=peer_transport)
         register_readiness_check("mongo", mongo_ping_check)
         # Design v2.1: no Temporal worker, no outbox. The orchestrator's ApplicationWorkflow calls
         # POST /internal/scores and records CandidateScored as an analytics fact itself
@@ -73,6 +73,6 @@ def create_app(settings: Settings | None = None, *, peer_transport=None,
     async def score_application(body: ScoreRequest) -> dict:
         """The score_application step (design v2.1): 422 CANNOT_SCORE is final, 503 means try again later."""
         return await scoring.score_application(body.application_id, body.candidate_id, body.job_id,
-                                               body.min_experience_years)
+                                               body.min_experience_years, semantic_weight=settings.semantic_weight)
 
     return app

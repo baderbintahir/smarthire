@@ -6,11 +6,23 @@ recruiter (or the AI assistant, Phase 16) WHY a candidate scored what they did.
     20  experience        candidate years vs the job's minimum (full points at or above it)
 
 Skill names are compared after the shared normalization (smarthire_common.skills), so "k8s" in a resume
-matches "Kubernetes" in a job. Semantic similarity is added in Phase 15."""
+matches "Kubernetes" in a job.
+
+Phase 15 adds MEANING: the semantic index's similarity between the resume and the job (0..1), as a
+weighted part of the final score. The rule-based score and its breakdown stay, because they explain it."""
 
 from smarthire_common.skills import normalize
 
 REQUIRED_POINTS, OTHER_POINTS, EXPERIENCE_POINTS = 70.0, 10.0, 20.0
+
+
+def combine(rule_score: float, similarity: float | None, weight: float) -> tuple[float, float | None]:
+    """(final score, semantic score 0-100). No similarity (resume or job not indexed, index down): the rule
+    score alone, so scoring never waits for or fails on the semantic index."""
+    if similarity is None:
+        return rule_score, None
+    semantic = 100.0 * similarity
+    return round((1 - weight) * rule_score + weight * semantic, 2), round(semantic, 2)
 
 
 def _share(wanted: list[str], have: set[str]) -> float:

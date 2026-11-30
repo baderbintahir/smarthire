@@ -1,7 +1,7 @@
 """Candidate's actions (design v2.0/2.1, flow W9).
 
 ResumeProcessingWorkflow   action "upload-resume"   id resume-{resume id}
-    commit: register_resume (Candidate)  ->  parse_resume (candidate-parser)
+    commit: register_resume (Candidate)  ->  parse_resume (candidate-parser)  ->  index_resume (semantic index)
 The file is already in MinIO when the workflow starts; only its object key travels through Temporal
 (payloads are limited to about 2 MB, and files have no business in a workflow history)."""
 
@@ -29,7 +29,13 @@ class ResumeProcessingWorkflow(CommitFirst):
             if business_error(err) is not None:
                 return "UNREADABLE"  # 422: the file can't be read; the resume is FAILED with the reason
             return "PARSER_UNAVAILABLE"
-        # Phase 15: embed_resume (semantic index) goes here
+        try:
+            # Phase 15: the resume becomes searchable by meaning. Not needed to apply or be scored (Scoring
+            # uses the rule-based score alone without it), so giving up after an hour only loses search
+            await call("index_resume", "semantic", "PUT", f"/internal/resume-vectors/{resume_id}",
+                       give_up_after=timedelta(hours=1))
+        except ActivityError:
+            return "PARSED_NOT_INDEXED"
         return "PARSED"
 
     @workflow.update

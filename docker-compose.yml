@@ -344,6 +344,47 @@ services:
       timeout: 3s
       retries: 5
 
+  # ------------------------------------------------------------ semantic search (Phase 15, Part B)
+  qdrant:
+    image: qdrant/qdrant:v1.20.0                   # pinned: vector database (jobs and resumes as vectors)
+    environment:
+      QDRANT__TELEMETRY_DISABLED: "true"           # Qdrant reports anonymous usage stats by default: off
+    ports:
+      - "127.0.0.1:6333:6333"                      # REST API + dashboard http://localhost:6333/dashboard (no auth: localhost only)
+    volumes:
+      - qdrantdata:/qdrant/storage                 # vectors survive restarts
+    # No healthcheck: the image has no curl/wget/bash. semantic_index waits for it at startup (retries) and
+    # reports it in its own readiness check
+
+  semantic_index:                                  # Phase 15: vectors written by workflow steps, searched by meaning
+    build:
+      context: .                                   # repo root: the image needs libs/ too
+      dockerfile: services/semantic_index/Dockerfile
+    environment:
+      SERVICE_NAME: semantic_index
+      TRACING_ENABLED: "true"                     # spans to Jaeger (Phase 13)
+      PORT: "8009"
+      QDRANT_URL: http://qdrant:6333
+      REDIS_URL: redis://redis:6379/0              # token denylist (it verifies user tokens too)
+      EMBEDDING_PROVIDER: local                    # all-MiniLM-L6-v2 in-process (no API key)
+      EMBEDDING_CACHE_DIR: /models                 # the model is downloaded once (~90 MB) into the volume
+      FORWARDED_ALLOW_IPS: 172.30.0.10
+    volumes:
+      - embeddingmodels:/models
+    ports:
+      - "127.0.0.1:8009:8009"                      # debugging only: clients go through the gateway
+    depends_on:
+      qdrant:
+        condition: service_started
+      redis:
+        condition: service_healthy
+    healthcheck:                                   # slim image has no curl, so use python
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8009/health/live')"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+      start_period: 120s                           # first start downloads the model
+
   orchestrator:                                    # design v2.1: runs every workflow, the only Temporal client
     build:
       context: .
@@ -465,6 +506,8 @@ volumes:
   mongodata:
   promdata:
   grafanadata:
+  qdrantdata:
+  embeddingmodels:
 
 networks:
   default:

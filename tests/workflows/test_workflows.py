@@ -118,6 +118,8 @@ def candidate_with_parsed_resume(lines=None) -> tuple[str, dict]:
                       headers=auth, timeout=15).status_code == 202
     wait_for(lambda: httpx.get(f"{GATEWAY}/candidates/me", headers=auth).json()["active_resume"]["status"] == "PARSED",
              timeout=30, what="the resume to be parsed")
+    resume_id = httpx.get(f"{GATEWAY}/candidates/me", headers=auth).json()["active_resume"]["id"]
+    completed(f"resume-{resume_id}")  # Phase 15: index_resume runs after parsing; the workflow ends after it
     return candidate_id, auth
 
 
@@ -263,8 +265,12 @@ def test_application_is_scored_screened_and_emailed_once():
     row = httpx.get(f"{GATEWAY}/jobs/{job['id']}/applications", headers=rec).json()["items"][0]
     # must-haves: python + kubernetes ("k8s" in the resume) of 3 -> 70 * 2/3; other job skills (kafka, sql
     # from the description): none -> 0 of 10; experience 9 years >= 2 -> 20
-    assert (row["status"], row["score_status"], row["score"]) == ("SCREENING", "SCORED", round(70 * 2 / 3 + 0 + 20, 2))
-    assert httpx.get(f"http://localhost:8006/scores/{application['id']}").json()["breakdown"]["missing_skills"] == ["rust"]
+    score = httpx.get(f"http://localhost:8006/scores/{application['id']}").json()
+    assert score["rule_score"] == round(70 * 2 / 3 + 0 + 20, 2) and score["breakdown"]["missing_skills"] == ["rust"]
+    # Phase 15: 80% rules + 20% meaning (the resume indexed right after parsing, the job before READY)
+    assert score["semantic_score"] is not None
+    assert score["score"] == round(0.8 * score["rule_score"] + 0.2 * score["semantic_score"], 2)
+    assert (row["status"], row["score_status"], row["score"]) == ("SCREENING", "SCORED", score["score"])
     history = httpx.get(f"{GATEWAY}/applications/{application['id']}", headers=auth).json()["history"]
     assert [h["to_stage"] for h in history] == ["SUBMITTED", "SCREENING"]
     assert facts_of("application_id", application["id"]) == ["ApplicationSubmitted", "CandidateScored",
@@ -275,6 +281,31 @@ def test_application_is_scored_screened_and_emailed_once():
     apply(auth, job["id"], key)  # the same request again: answered from the Idempotency-Key, nothing re-runs
     time.sleep(5)
     assert emails_to(candidate_id) == expected
+
+
+def test_recruiter_ranks_applicants_by_meaning_and_nobody_sees_others_data():
+    """Phase 15 end to end: vectors written by the publishing and resume workflows, searched via the gateway."""
+    recruiter_id, token = register("RECRUITER")
+    rec = {"Authorization": f"Bearer {token}"}
+    job = published_job(token, title="Backend Engineer", required_skills=["Python"],
+                        description="Build REST APIs in Python with FastAPI and Postgres.")
+    designer_id, designer = candidate_with_parsed_resume(
+        ["Sam Lee - Graphic Designer", "Skills: Photoshop, Illustrator, branding, typography",
+         "Studio Nine, Designer, 2018 - present"])
+    developer_id, developer = candidate_with_parsed_resume()  # Python, FastAPI, Postgres
+    for auth in (designer, developer):
+        assert apply(auth, job["id"]).status_code == 202
+
+    ranked = httpx.post(f"{GATEWAY}/semantic/search", json={"job_id": job["id"]}, headers=rec, timeout=15).json()["items"]
+    assert [i["candidate_id"] for i in ranked] == [developer_id, designer_id]
+    assert ranked[0]["similarity"] > ranked[1]["similarity"]
+
+    _, other_token = register("RECRUITER")  # not the job's owner: Application says 404, so does the search
+    assert httpx.post(f"{GATEWAY}/semantic/search", json={"job_id": job["id"]},
+                      headers={"Authorization": f"Bearer {other_token}"}).status_code == 404
+    mine = httpx.post(f"{GATEWAY}/semantic/retrieve", json={"collection": "resumes", "query": "Python FastAPI developer"},
+                      headers=designer).json()["items"]
+    assert mine and all("Designer" in i["text"] or "Photoshop" in i["text"] for i in mine)  # only her own resume
 
 
 def test_a_step_whose_service_is_down_waits_then_finishes():

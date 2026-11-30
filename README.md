@@ -21,9 +21,9 @@ Read the docs as a website: **https://baderbintahir.github.io/smarthire/** (arch
 ## Architecture in one paragraph
 
 Clients call **Apache APISIX** (`:8000`), which verifies the JWT, checks revocation in Redis and applies rate
-limits. Behind it, nine FastAPI services each own their data (one Postgres schema and DB user per service, or a
-MongoDB database): identity, job, job_enrichment, candidate, application, scoring, notification, analytics and
-bff_web. A tenth service, the **orchestrator**, runs every workflow on **Temporal** and is the only part that
+limits. Behind it, ten FastAPI services each own their data (one Postgres schema and DB user per service, a
+MongoDB database, or Qdrant): identity, job, job_enrichment, candidate, application, scoring, notification, analytics,
+semantic_index (search by meaning, Part B) and bff_web. Another service, the **orchestrator**, runs every workflow on **Temporal** and is the only part that
 talks to it: a change other services react to (register, publish, apply, ...) is the first step of a workflow, the
 caller waits for it, and every later step (profiles, scores, emails, analytics facts) is an HTTP call to the owning
 service's `/internal/*` endpoint, retried until done. If the orchestrator or Temporal is down, the request gets 503
@@ -90,6 +90,7 @@ orchestrator's workflow and every step it called. Folder 10 calls internal endpo
 | Jaeger (traces) | http://localhost:16686 |
 | Prometheus | http://localhost:9090 |
 | Grafana | http://localhost:3001 |
+| Qdrant dashboard (vectors) | http://localhost:6333/dashboard |
 
 The gateway (`:8000`) is the one public entry point; every other port is published on `127.0.0.1` only.
 

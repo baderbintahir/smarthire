@@ -2,10 +2,12 @@
 
 JobPublishingWorkflow   actions "publish-job", "edit-ready-job"   id publish-{job}-v{version the client saw}
     commit: start_processing (Job)  ->  replica PROCESSING  ->  build_structured_job (Enrichment)  ->
-    mark_ready (Job)  ->  replica READY, fact JobReady, email JOB_READY
-    on failure: delete_structured_job (compensation)  ->  mark_failed  ->  replica FAILED, fact, email
+    index_job_vector (Semantic index)  ->  mark_ready (Job)  ->  replica READY, fact JobReady, email JOB_READY
+    on failure: delete_job_vector, delete_structured_job (compensations, reverse order)  ->  mark_failed  ->
+    replica FAILED, fact, email
 JobClosingWorkflow      action "close-job"   id close-{job}   (CLOSED is final: a job closes once)
-    commit: close (Job)  ->  close_job_applications (Application)  ->  signal each closed application"""
+    commit: close (Job)  ->  close_job_applications (Application)  ->  signal each closed application  ->
+    close_job_vectors (Semantic index)"""
 
 from datetime import timedelta
 
@@ -43,18 +45,27 @@ class JobPublishingWorkflow(CommitFirst):
         replica = f"/internal/job-replicas/{job_id}"
         await call("sync_job_replica", "application", "PUT", replica, job)  # PROCESSING: nobody applies meanwhile
 
-        stored = False
+        stored = indexed = False
         step = "build_structured_job"
         try:
             await call(step, "enrichment", "POST", "/internal/structured-jobs",
                        {"job_id": job_id, "version": version, "description": job["description"],
                         "required_skills": job["required_skills"]}, retry=STEP_RETRY, give_up_after=STEP_LIMIT)
             stored = True
+            step = "index_job_vector"  # Phase 15: a job is READY only once it is searchable by meaning
+            await call(step, "semantic", "PUT", f"/internal/job-vectors/{job_id}/{version}",
+                       {"recruiter_id": job["recruiter_id"], "title": job["title"], "description": job["description"],
+                        "required_skills": job["required_skills"]}, retry=STEP_RETRY, give_up_after=STEP_LIMIT)
+            indexed = True
             step = "mark_ready"
             ready = await call(step, "job", "POST", f"/internal/jobs/{job_id}/ready", {"version": version},
                                retry=STEP_RETRY, give_up_after=STEP_LIMIT)
         except ActivityError as err:
-            if stored:  # undo the completed steps, in reverse order
+            # Undo the completed steps, in reverse order
+            if indexed:
+                await call("delete_job_vector", "semantic", "DELETE", f"/internal/job-vectors/{job_id}/{version}",
+                           retry=COMPENSATION_RETRY, give_up_after=timedelta(minutes=10))
+            if stored:
                 await call("delete_structured_job", "enrichment", "DELETE",
                            f"/internal/structured-jobs/{job_id}/{version}",
                            retry=COMPENSATION_RETRY, give_up_after=timedelta(minutes=10))
@@ -104,6 +115,8 @@ class JobClosingWorkflow(CommitFirst):
                     application_workflow_id(job["job_id"], application["candidate_id"])).signal("job_closed")
             except Exception:
                 workflow.logger.info("no running workflow for application %s", application["application_id"])
+        # Phase 15: closed jobs leave semantic retrieval (the vectors stay for history)
+        await call("close_job_vectors", "semantic", "POST", f"/internal/job-vectors/{job['job_id']}/close")
         return "DONE"
 
     @workflow.update

@@ -109,3 +109,13 @@ async def test_unreadable_file_is_failed_not_retried(stores):
 
 async def test_unknown_resume_is_missing(stores):
     assert await parsing.parse_resume(uuid.uuid4()) == "missing"
+
+
+async def test_resume_text_only_for_parsed_resumes(stores):
+    """The semantic index reads the text of PARSED resumes (Phase 15); before parsing there is nothing to index."""
+    resume_id = await uploaded(make_pdf(RESUME_LINES))
+    assert await parsing.resume_text(resume_id) is None  # still UPLOADED
+    await parsing.parse_resume(resume_id)
+    found = await parsing.resume_text(resume_id)
+    assert found["resume_id"] == str(resume_id) and "Python" in found["text"]
+    assert await parsing.resume_text(uuid.uuid4()) is None

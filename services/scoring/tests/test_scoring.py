@@ -49,8 +49,14 @@ def test_without_required_skills_all_job_skills_count_as_required():
 APP, CANDIDATE, JOB = "app-1", "cand-1", "job-1"
 
 
-def fake_peers(resume_status="PARSED", job_found=True, candidate_down=False):
+def fake_peers(resume_status="PARSED", job_found=True, candidate_down=False, similarity=None, semantic_down=False):
     def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/internal/similarity":
+            if semantic_down:
+                return httpx.Response(503)
+            if similarity is None:
+                return httpx.Response(404, json={"error": {"code": "RESUME_NOT_INDEXED"}})
+            return httpx.Response(200, json={"similarity": similarity})
         if "/internal/candidates/" in request.url.path:
             if candidate_down:
                 return httpx.Response(503)
@@ -88,6 +94,21 @@ async def test_scores_and_saves(stores):
     assert result["score"] == 70 + 0 + 20  # both must-haves (k8s = kubernetes), no sql, 4 >= 2 years
     doc = await scores.get(APP)
     assert doc["job_id"] == JOB and doc["score"] == 90.0 and doc["semantic_score"] is None
+
+
+async def test_meaning_is_a_weighted_part_of_the_score(stores):
+    """Step 15.6: 80% rules + 20% meaning; the rule-based breakdown stays to explain it."""
+    result = await run(similarity=0.5)
+    assert result["score"] == 0.8 * 90 + 0.2 * 50
+    assert result["breakdown"]["rule_score"] == 90.0 and result["breakdown"]["semantic_score"] == 50.0
+    assert result["breakdown"]["matched_skills"]  # still explainable
+    assert (await scores.get(APP))["semantic_score"] == 50.0
+
+
+@pytest.mark.parametrize("options", [{"similarity": None}, {"semantic_down": True}])
+async def test_without_the_semantic_index_the_rule_score_counts_alone(stores, options):
+    result = await run(**options)  # not indexed yet, or the index is down: never a reason to fail scoring
+    assert result["score"] == 90.0 and result["breakdown"]["semantic_score"] is None
 
 
 async def test_running_twice_keeps_one_score(stores):

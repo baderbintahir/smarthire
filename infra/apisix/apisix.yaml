@@ -116,6 +116,21 @@ upstreams:
         # ITS dependencies is down, which is no reason to stop routing to it
         unhealthy: { http_statuses: [502, 504], http_failures: 3, tcp_failures: 2, timeouts: 3 }
 
+  - id: semantic_index                               # Phase 15
+    type: roundrobin
+    nodes: { "semantic_index:8009": 1 }
+    timeout: { connect: 2, send: 10, read: 10 }
+    checks:
+      active:
+        type: http
+        http_path: /health/ready
+        timeout: 2
+        healthy: { interval: 2, successes: 1 }
+        unhealthy: { interval: 2, http_failures: 2, tcp_failures: 2, timeouts: 2 }
+      passive:
+        healthy: { http_statuses: [200, 201, 202, 204], successes: 3 }
+        unhealthy: { http_statuses: [502, 504], http_failures: 3, tcp_failures: 2, timeouts: 3 }
+
 # ---------------------------------------------------------------- reusable plugin bundles
 plugin_configs:
   # Protected routes: verify the JWT, check revocation, then rate-limit per user.
@@ -274,16 +289,16 @@ routes:
     plugins:
       proxy-rewrite: { regex_uri: ["^/api/(.*)", "/$1"] }
 
-  - id: assistant                                # SSE: see Step 4.5 notes in CLAUDE.md
-    uris: [/api/assistant, /api/assistant/*]
-    upstream_id: ai_assistant
+  - id: semantic                                 # Phase 15: applicant ranking + assistant retrieval
+    uris: [/api/semantic, /api/semantic/*]
+    upstream_id: semantic_index
     plugin_config_id: authenticated
     plugins:
       proxy-rewrite: { regex_uri: ["^/api/(.*)", "/$1"] }
 
-  - id: bff
-    uris: [/api/bff, /api/bff/*]
-    upstream_id: bff_web
+  - id: assistant                                # SSE: see Step 4.5 notes in CLAUDE.md
+    uris: [/api/assistant, /api/assistant/*]
+    upstream_id: ai_assistant
     plugin_config_id: authenticated
     plugins:
       proxy-rewrite: { regex_uri: ["^/api/(.*)", "/$1"] }

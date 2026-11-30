@@ -25,8 +25,9 @@ class Settings(BaseServiceSettings):
     scoring_url: str = "http://scoring:8006"
     notification_url: str = "http://notification:8007"
     analytics_url: str = "http://analytics:8008"
+    semantic_url: str = "http://semantic_index:8009"  # Phase 15: job and resume vectors
 
     def service_urls(self) -> dict[str, str]:
         names = ("identity", "job", "enrichment", "candidate", "candidate_parser", "application", "scoring",
-                 "notification", "analytics")
+                 "notification", "analytics", "semantic")
         return {name: getattr(self, f"{name}_url") for name in names}

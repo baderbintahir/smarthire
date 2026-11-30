@@ -28,6 +28,7 @@ class FakeCandidate:
         self.resumes: dict[str, dict] = {}
         self.unreadable: set[str] = set()
         self.profiles: set[str] = set()
+        self.indexed: list[str] = []  # Phase 15: resumes sent to the semantic index
 
     async def handler(self, request: httpx.Request) -> httpx.Response:
         path = request.url.path
@@ -44,6 +45,9 @@ class FakeCandidate:
                 return httpx.Response(422, json={"error": {"code": "RESUME_UNREADABLE", "message": "unreadable"}})
             resume["status"] = "PARSED"
             return httpx.Response(200, json={"status": "PARSED"})
+        if request.url.host == "semantic" and path.startswith("/internal/resume-vectors/"):
+            self.indexed.append(path.split("/")[3])
+            return httpx.Response(200, json={"chunks": 1})
         return httpx.Response(404)
 
 
@@ -52,7 +56,8 @@ async def setup():
     env = await WorkflowEnvironment.start_local(data_converter=encrypted_converter(os.urandom(32)))
     fake = FakeCandidate()
     signer = ServiceTokenSigner(rsa.generate_private_key(public_exponent=65537, key_size=2048))
-    steps = ServiceSteps({"candidate": "http://candidate", "candidate_parser": "http://candidate-parser"}, signer,
+    steps = ServiceSteps({"candidate": "http://candidate", "candidate_parser": "http://candidate-parser",
+                          "semantic": "http://semantic"}, signer,
                          httpx.AsyncClient(transport=httpx.MockTransport(fake.handler)))
     settings = Settings(service_name="orchestrator", task_queue=TASK_QUEUE, temporal_enabled=False)
     async with Worker(env.client, task_queue=TASK_QUEUE, workflows=WORKFLOWS, activities=[steps.call_service]):
@@ -79,7 +84,7 @@ async def test_upload_is_registered_then_parsed(setup):
     assert r.status_code == 200 and r.json()["result"]["status"] == "UPLOADED"  # the caller's 202 body
     resume_id = body["key"]["resume_id"]
     assert await temporal.get_workflow_handle(f"resume-{resume_id}").result() == "PARSED"
-    assert fake.resumes[resume_id]["status"] == "PARSED"
+    assert fake.resumes[resume_id]["status"] == "PARSED" and fake.indexed == [resume_id]  # then made searchable
 
 
 async def test_unreadable_file_ends_without_retries(setup):

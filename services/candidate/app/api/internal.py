@@ -55,6 +55,15 @@ async def candidate_resume(candidate_id: uuid.UUID, session: AsyncSession = Depe
     )
 
 
+@router.get("/resumes/{resume_id}/text")
+async def resume_text(resume_id: uuid.UUID) -> dict:
+    """The semantic index's index_resume step reads the text here (Phase 15). PARSED resumes only."""
+    text = await parsing.resume_text(resume_id)
+    if text is None:
+        raise NotFoundError("No parsed resume with this id", code="RESUME_NOT_FOUND")
+    return text
+
+
 @router.put("/candidates/{candidate_id}", dependencies=COMMIT_STEP)
 async def create_profile(candidate_id: uuid.UUID, session: AsyncSession = Depends(get_session)) -> dict:
     """create_candidate_profile step (RegistrationWorkflow, RoleChangeWorkflow): an empty profile with the
