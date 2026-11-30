@@ -105,7 +105,7 @@ Update this as steps finish. Mark `[x]` only when "Done when" is verified.
 - [x] Phase 16 AI assistant (part-b): [x] 16.1 Claude client + breaker · [x] 16.2 tools · [x] 16.3 recruiter graph · [x] 16.4 candidate graph · [x] 16.5 SSE endpoints + conversations · [x] 16.6 ranking jobs · [x] 16.7 metrics/tracing (ai_assistant 19, orchestrator 36)
 - [x] Phase 17 Testing, docs, polish (part-b): [x] 17.1 contract tests (35) · [x] 17.2 e2e journey (1) · [x] 17.3 README · [x] 17.4 rule review; tag v1.0 pending the user's go (and 14.6)
 
-**Next step:** all phases built on branch `part-b`. Open: the user adds `ANTHROPIC_API_KEY` (and optionally `LLM_MODEL`) to `.env` + `.env.example` (Claude can't edit `.env*`), merge part-b into main, tags v0.1-core (needs 14.6 screenshots) and v1.0.
+**Next step:** all phases are built and merged into `main` (2026-11-30; `part-b` = main, stash dropped). Open: the user adds `ANTHROPIC_API_KEY` (and optionally `LLM_MODEL`) to `.env` + `.env.example` (Claude can't edit `.env*`), then a live check with a real model (`make test-e2e` takes the streamed-answer branch), then tag v1.0. v0.1-core still needs the 14.6 screenshots.
 
 ## Decisions & notes
 (Append facts future sessions need that aren't obvious from the code, e.g.
