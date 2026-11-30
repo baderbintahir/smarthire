@@ -4,9 +4,11 @@ Every public API call, in the order that tests the whole application end to end.
 [`postman/SmartHire.postman_collection.json`](../postman/SmartHire.postman_collection.json) by
 `make api-walkthrough`; do not edit by hand.
 
-**Run it in Postman:** import the collection and use **Run collection** on folders 1-9, with a delay of
-about 2500 ms between requests (publishing, resume parsing and scoring run in the background).
-Verified end to end with newman: 44 requests, 0 failures.
+**Run it in Postman:** import the collection and use **Run collection** on folders 1-10, with a delay of
+about 2500 ms between requests (publishing, resume parsing, indexing and scoring run in the background).
+Folder 8 is Part B: semantic search and the AI assistant. Verified end to end with newman on 2026-11-30:
+folders 1-9, 49 requests, 30 assertions, 0 failures (`npx newman run postman/SmartHire.postman_collection.json
+--working-dir postman --delay-request 2500`; `--working-dir` lets it find the sample resume).
 
 **Before you start**
 
@@ -14,6 +16,8 @@ Verified end to end with newman: 44 requests, 0 failures.
 2. Create an admin whose password matches the `password` variable (`ChangeMe123!`):
    `docker compose exec -it identity python -m app.cli create-admin admin@example.com`
 3. Running it again? Change `candidateEmail` and `recruiterEmail` (an email registers only once: 409).
+4. Optional: `ANTHROPIC_API_KEY=...` in `.env` for real assistant answers. Without it the assistant answers
+   503 `LLM_UNAVAILABLE` (the requests accept that), and score explanations still work without the model.
 
 **How to read the steps**
 
@@ -25,7 +29,7 @@ Verified end to end with newman: 44 requests, 0 failures.
 - Every error has the shape `{"error": {"code", "message", "request_id", "details?"}}`.
 
 **Where to watch** the background work: Temporal UI http://localhost:8088 (workflows), Mailpit http://localhost:8025 (emails), Jaeger http://localhost:16686
-(traces), Grafana http://localhost:3001 (dashboards).
+(traces), Grafana http://localhost:3001 (dashboards), Qdrant http://localhost:6333/dashboard (vectors).
 
 ## 1 Auth
 
@@ -479,39 +483,175 @@ Saves: `applicationVersion`
 > Role: RECRUITER or ADMIN (uses `recruiterToken`).
 > Success: 200 OK.
 
-## 8 Wrap up (run last)
+## 8 Search & AI assistant (Part B)
 
-Ends the demo: close the job, try to withdraw, log out. Run after folders 1-7.
+Phase 15 (semantic index) and Phase 16 (AI assistant). Run after folders 1-7: the job, the resume and the application exist. Assistant answers stream as Server-Sent Events (`event: start`, `token`..., `done`); Postman shows the raw stream. Without `ANTHROPIC_API_KEY` the assistant answers 503 LLM_UNAVAILABLE, except score explanations (answered from the Scoring breakdown).
 
-### 36. Close job
+### 36. Rank my applicants by meaning
+
+`POST /api/semantic/search` · Token: recruiter token
+
+```json
+{
+  "job_id": "{{jobId}}",
+  "limit": 10
+}
+```
+
+> Role: RECRUITER (job owner; another recruiter gets 404 from Application, passed on). Body: `job_id`, optional `query` (rank by free text instead of the job), `limit` (1-50).
+> Success: 200 OK, `{items: [{candidate_id, application_id, candidate_name, similarity, matching_text}]}`.
+
+### 37. Rank my applicants by a question
+
+`POST /api/semantic/search` · Token: recruiter token
+
+```json
+{
+  "job_id": "{{jobId}}",
+  "query": "backend developer with Python and Docker",
+  "limit": 5
+}
+```
+
+> Role: RECRUITER. The same ranking, by the meaning of a free-text query.
+> Success: 200 OK.
+
+### 38. Retrieve published jobs by meaning
+
+`POST /api/semantic/retrieve` · Token: candidate token
+
+```json
+{
+  "collection": "jobs",
+  "query": "Python backend role",
+  "limit": 5
+}
+```
+
+> Role: any signed-in user. `collection: jobs` searches READY jobs only (public data). Context source for the assistant.
+> Success: 200 OK, `{items: [{job_id, title, score, text}]}`.
+
+### 39. Retrieve my own resume text
+
+`POST /api/semantic/retrieve` · Token: candidate token
+
+```json
+{
+  "collection": "resumes",
+  "query": "Python FastAPI experience",
+  "limit": 3
+}
+```
+
+> Role: CANDIDATE. `collection: resumes` is filtered to the TOKEN's candidate: nobody can read another candidate's resume.
+> Success: 200 OK, chunks of the caller's own active resume.
+
+### 40. Retrieve resumes as the recruiter (own only)
+
+`POST /api/semantic/retrieve` · Token: recruiter token
+
+```json
+{
+  "collection": "resumes",
+  "query": "Python",
+  "limit": 3
+}
+```
+
+> Role: the recruiter, who also took the CANDIDATE role in folder 1. Resume text is filtered to the TOKEN's own candidate id, so they get only their own (they have none): never the applicant's. A user with no CANDIDATE role gets 403; recruiters rank applicants with `/semantic/search`.
+> Success: 200 OK, `items: []`.
+
+### 41. Ask the candidate assistant (fit check)
+
+`POST /api/assistant/candidate` · Token: candidate token
+
+```json
+{
+  "message": "Am I a good fit for this job?",
+  "job_id": "{{jobId}}"
+}
+```
+
+> Role: CANDIDATE. Body: `message`, optional `job_id`, `application_id`, `conversation_id` (continue a conversation). Uses only public job data and the candidate's own data.
+> Success: 200 `text/event-stream` (start, token..., done); 503 LLM_UNAVAILABLE before streaming if the model is down or no API key is set.
+
+### 42. Ask the recruiter assistant (explain a score)
+
+`POST /api/assistant/recruiter` · Token: recruiter token
+
+```json
+{
+  "message": "Why was this candidate ranked like this?",
+  "application_id": "{{applicationId}}"
+}
+```
+
+> Role: RECRUITER. Score explanations work even without the model: they are built from the Scoring breakdown (`done` carries `degraded: true`).
+> Success: 200 `text/event-stream`.
+
+### 43. My assistant conversations
+
+`GET /api/assistant/conversations` · Token: recruiter token
+
+> Role: any signed-in user; own conversations only, newest first.
+> Success: 200 OK, `{items: [{id, agent, title, updated_at}]}`.
+
+### 44. Rank all applicants in the background
+
+`POST /api/assistant/jobs` · Token: recruiter token
+
+```json
+{
+  "kind": "rank_applicants",
+  "job_id": "{{jobId}}"
+}
+```
+
+> Role: RECRUITER (job owner). Starts the orchestrator's AssistantRankingWorkflow (batches of 25). Saves `id` into `assistantJobId`.
+> Success: 202 Accepted, `{id, status: RUNNING}`.
+
+Saves: `assistantJobId`
+
+### 45. Background ranking result
+
+`GET /api/assistant/jobs/{{assistantJobId}}` · Token: recruiter token
+
+> Role: the recruiter who started it. `status` RUNNING, SUCCEEDED or FAILED; `progress {done, total}`; `result {ranking, summary}` (summary null without the model).
+> Success: 200 OK.
+
+## 9 Wrap up (run last)
+
+Ends the demo: close the job, try to withdraw, log out. Run after folders 1-8.
+
+### 46. Close job
 
 `POST /api/jobs/{{jobId}}/close` · Token: recruiter token
 
 > Role: RECRUITER (owner). Success: 200 OK. Applications still SUBMITTED are closed; ones the recruiter already acted on keep their state.
 
-### 37. Withdraw application
+### 47. Withdraw application
 
 `POST /api/applications/{{applicationId}}/withdraw` · Token: candidate token
 
 > Role: CANDIDATE (the applicant). Success: 200 OK while the application is active. In a full run the recruiter has already made a decision (folder 5), so this returns 409: a HIRED/REJECTED application is final.
 
-### 38. Logout all sessions
+### 48. Logout all sessions
 
 `POST /api/identity/auth/logout-all` · Token: candidate token
 
 > Role: any authenticated user (uses `candidateToken`). Revokes all sessions.
 > Success: 204 No Content. Demo: run at the end.
 
-### 39. Logout
+### 49. Logout
 
 `POST /api/identity/auth/logout` · Token: none
 
 > Role: public; authenticated by the httpOnly, Secure `refresh_token` cookie (path `/api/identity/auth`) set by Login. Postman's cookie jar keeps and sends it automatically.
 > Success: 204 No Content. Demo: run at the end.
 
-## 9 Admin
+## 10 Admin
 
-### 40. Login (admin)
+### 50. Login (admin)
 
 `POST /api/identity/auth/login` · Token: none
 
@@ -527,20 +667,20 @@ Ends the demo: close the job, try to withdraw, log out. Run after folders 1-7.
 
 Saves: `adminToken`
 
-### 41. Revoke access token (by jti)
+### 51. Revoke access token (by jti)
 
 `POST /api/identity/auth/revoke/:jti` · Token: admin token
 
 > Role: ADMIN. Revokes ONE access token: the pre-request script takes the jti from `candidateToken`. Success: 204 No Content; that token now gets 401 at the gateway.
 
-### 42. Suspend user
+### 52. Suspend user
 
 `POST /api/identity/users/{{candidateId}}/suspend` · Token: admin token
 
 > Role: ADMIN. Uses `candidateId` (equal to the Identity user id) as the target.
 > Success: 204 No Content.
 
-### 43. Grant a role
+### 53. Grant a role
 
 `POST /api/identity/users/{{candidateId}}/roles` · Token: admin token
 
@@ -553,57 +693,71 @@ Saves: `adminToken`
 > Role: ADMIN. Grants any role (ADMIN included) to `candidateId`.
 > Success: 201 Created (409 ROLE_ALREADY_HELD). Emits `RoleGranted`.
 
-### 44. Revoke a role
+### 54. Revoke a role
 
 `DELETE /api/identity/users/{{candidateId}}/roles/RECRUITER` · Token: admin token
 
 > Role: ADMIN. Takes the role away and bumps `token_version` + sets `revoked_before`: the user's current tokens stop working everywhere; they log in again or refresh.
 > Success: 204 No Content (404 ROLE_NOT_HELD; 409 LAST_ROLE if it is their only role). Emits `RoleRevoked`.
 
-## 10 Internal (service-to-service, NOT via gateway)
+## 11 Internal (service-to-service, NOT via gateway)
 
 Direct service URLs inside the local environment. These endpoints are not exposed through the gateway and take no token.
 
 Not part of the flow: these call services directly (not through the gateway), for debugging. Paths are full URLs.
 
-### 45. Identity: user contact
+### 55. Identity: user contact
 
 `GET http://localhost:8001/internal/users/{{candidateId}}/contact` · Token: none
 
 > Internal service-to-service endpoint. Not exposed through the gateway; no token. Called by Notification.
 > Success: 200 OK.
 
-### 46. Candidate: resume for scoring
+### 56. Candidate: resume for scoring
 
 `GET http://localhost:8004/internal/candidates/{{candidateId}}/resume` · Token: none
 
 > Internal service-to-service endpoint. Not exposed through the gateway; no token. Called by Scoring.
 > Success: 200 OK.
 
-### 47. Job Enrichment: structured job
+### 57. Job Enrichment: structured job
 
 `GET http://localhost:8003/jobs/{{jobId}}/structured` · Token: none
 
 > Internal service-to-service endpoint. Not exposed through the gateway; no token.
 > Success: 200 OK.
 
-### 48. Job Enrichment: search jobs
+### 58. Job Enrichment: search jobs
 
 `GET http://localhost:8003/search/jobs?q=python` · Token: none
 
 > Internal service-to-service endpoint. Not exposed through the gateway; no token.
 > Success: 200 OK.
 
-### 49. Scoring: score
+### 59. Scoring: score
 
 `GET http://localhost:8006/scores/{{applicationId}}` · Token: none
 
 > Internal service-to-service endpoint. Not exposed through the gateway; no token. Called by the BFF.
 > Success: 200 OK.
 
-### 50. Application: board summary
+### 60. Application: board summary
 
 `GET http://localhost:8005/jobs/{{jobId}}/applications/summary` · Token: none
 
 > Internal service-to-service endpoint. Not exposed through the gateway; no token. Called by the BFF. Application runs 2 replicas without a host port; call it from inside the Compose network.
 > Success: 200 OK.
+
+### 61. Semantic index: resume-to-job similarity
+
+`GET http://localhost:8009/internal/similarity?job_id={{jobId}}&candidate_id={{candidateId}}` · Token: none
+
+> Internal service-to-service endpoint. Not exposed through the gateway; no token (a read, protected by the network). Called by Scoring.
+> Success: 200 OK, `{similarity}` 0..1; 404 if the job or resume isn't indexed.
+
+### 62. Candidate: resume text (for indexing)
+
+`GET http://localhost:8004/internal/resumes/{{resumeId}}/text` · Token: none
+
+> Internal service-to-service endpoint. Not exposed through the gateway; no token. Called by the semantic index's index_resume step.
+> Success: 200 OK, `{resume_id, candidate_id, text}`; 404 unless the resume is PARSED.

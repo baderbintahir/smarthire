@@ -26,9 +26,11 @@ Every public API call, in the order that tests the whole application end to end.
 [`postman/SmartHire.postman_collection.json`](../postman/SmartHire.postman_collection.json) by
 `make api-walkthrough`; do not edit by hand.
 
-**Run it in Postman:** import the collection and use **Run collection** on folders 1-9, with a delay of
-about 2500 ms between requests (publishing, resume parsing and scoring run in the background).
-Verified end to end with newman: 44 requests, 0 failures.
+**Run it in Postman:** import the collection and use **Run collection** on folders 1-10, with a delay of
+about 2500 ms between requests (publishing, resume parsing, indexing and scoring run in the background).
+Folder 8 is Part B: semantic search and the AI assistant. Verified end to end with newman on 2026-11-30:
+folders 1-9, 49 requests, 30 assertions, 0 failures (`npx newman run postman/SmartHire.postman_collection.json
+--working-dir postman --delay-request 2500`; `--working-dir` lets it find the sample resume).
 
 **Before you start**
 
@@ -36,6 +38,8 @@ Verified end to end with newman: 44 requests, 0 failures.
 2. Create an admin whose password matches the `password` variable (`ChangeMe123!`):
    `docker compose exec -it identity python -m app.cli create-admin admin@example.com`
 3. Running it again? Change `candidateEmail` and `recruiterEmail` (an email registers only once: 409).
+4. Optional: `ANTHROPIC_API_KEY=...` in `.env` for real assistant answers. Without it the assistant answers
+   503 `LLM_UNAVAILABLE` (the requests accept that), and score explanations still work without the model.
 
 **How to read the steps**
 
@@ -47,7 +51,7 @@ Verified end to end with newman: 44 requests, 0 failures.
 - Every error has the shape `{"error": {"code", "message", "request_id", "details?"}}`.
 
 **Where to watch** the background work: Temporal UI http://localhost:8088 (workflows), Mailpit http://localhost:8025 (emails), Jaeger http://localhost:16686
-(traces), Grafana http://localhost:3001 (dashboards).
+(traces), Grafana http://localhost:3001 (dashboards), Qdrant http://localhost:6333/dashboard (vectors).
 """
 
 
@@ -101,7 +105,7 @@ INTERNAL_NOTE = ("Not part of the flow: these call services directly (not throug
 
 
 def is_internal(folder: dict) -> bool:
-    return folder["name"].startswith("10 ")
+    return "Internal" in folder["name"]
 
 
 def write_markdown(collection: dict) -> int:

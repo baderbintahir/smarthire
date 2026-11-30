@@ -876,3 +876,11 @@ chosen library variants, deviations from the plan, ports changed, known TODOs.)
   not-deployed.invalid). Fixed: orchestrator actions.py reads the stored future on WorkflowAlreadyStartedError too
   ("Future exception was never retrieved" log). Rule review: routers in semantic_index/ai_assistant no longer call
   repositories directly. README's `make up` line no longer mentions Kafka topics/schemas.
+- POSTMAN / DOCS (2026-11-30): collection folder 8 "Search & AI assistant (Part B)" (10 requests; assistant requests
+  accept 200 SSE or 503 LLM_UNAVAILABLE, so they pass without a key), folders renumbered (9 Wrap up, 10 Admin,
+  11 Internal; walkthrough.py now finds the internal folder by the word "Internal"), variable `assistantJobId`.
+  newman MUST run with `--working-dir postman` (else "Upload resume" sends no file -> every apply step fails):
+  folders 1-9 = 49 requests, 30 assertions, 0 failures. Folder 10 needs admin@example.com with the collection's
+  password: this dev DB has none (creating an admin is the user's step, blocked for Claude). architecture.html has a
+  "Part B: search & AI" sidebar group (#partb, #partb-semantic, #partb-assistant, #partb-flows, #partb-api,
+  #partb-run) with diagrams partb_overview and partb_graph.

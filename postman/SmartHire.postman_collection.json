@@ -2,7 +2,7 @@
   "info": {
     "_postman_id": "357079a5-f21a-45aa-8728-8a5dcef02ccd",
     "name": "SmartHire API (via gateway)",
-    "description": "SmartHire public API through the Apache APISIX gateway (`{{baseUrl}}` = http://localhost:8000/api; the gateway strips `/api`). Folders 1\u20139 follow the demo flow in order (Run collection works); folder 10 calls services directly and is not exposed publicly.\n\n**Authentication:** all non-public routes need `Authorization: Bearer <JWT>` (RS256). The gateway verifies the token and checks revocation.\n\n**Rate limits:**\n- Login: 30/min per IP\n- Public routes (shared): 120/min per IP\n- Authenticated routes: 300/min per user\n- A 429 response carries a `Retry-After` header.\n\n**Error response shape (all errors):**\n```json\n{\"error\": {\"code\": \"...\", \"message\": \"...\", \"request_id\": \"...\", \"details\": {}}}\n```\n`details` is optional.",
+    "description": "SmartHire public API through the Apache APISIX gateway (`{{baseUrl}}` = http://localhost:8000/api; the gateway strips `/api`). Folders 1–10 follow the demo flow in order (Run collection works); folder 8 is Part B (semantic search, AI assistant); folder 11 calls services directly and is not exposed publicly.\n\n**Authentication:** all non-public routes need `Authorization: Bearer <JWT>` (RS256). The gateway verifies the token and checks revocation.\n\n**Rate limits:**\n- Login: 30/min per IP\n- Public routes (shared): 120/min per IP\n- Authenticated routes: 300/min per user\n- A 429 response carries a `Retry-After` header.\n\n**Error response shape (all errors):**\n```json\n{\"error\": {\"code\": \"...\", \"message\": \"...\", \"request_id\": \"...\", \"details\": {}}}\n```\n`details` is optional.",
     "schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json"
   },
   "item": [
@@ -1300,8 +1300,521 @@
       }
     },
     {
-      "name": "8 Wrap up (run last)",
-      "description": "Ends the demo: close the job, try to withdraw, log out. Run after folders 1-7.",
+      "name": "8 Search & AI assistant (Part B)",
+      "description": "Phase 15 (semantic index) and Phase 16 (AI assistant). Run after folders 1-7: the job, the resume and the application exist. Assistant answers stream as Server-Sent Events (`event: start`, `token`..., `done`); Postman shows the raw stream. Without `ANTHROPIC_API_KEY` the assistant answers 503 LLM_UNAVAILABLE, except score explanations (answered from the Scoring breakdown).",
+      "item": [
+        {
+          "name": "Rank my applicants by meaning",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/semantic/search",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "semantic",
+                "search"
+              ]
+            },
+            "description": "Role: RECRUITER (job owner; another recruiter gets 404 from Application, passed on). Body: `job_id`, optional `query` (rank by free text instead of the job), `limit` (1-50).\nSuccess: 200 OK, `{items: [{candidate_id, application_id, candidate_name, similarity, matching_text}]}`.",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"job_id\": \"{{jobId}}\",\n  \"limit\": 10\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{recruiterToken}}",
+                  "type": "string"
+                }
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('200 OK', () => pm.response.to.have.status(200));",
+                  "pm.test('the applicant is ranked', () => pm.expect(pm.response.json().items.map(i => i.candidate_id)).to.include(pm.collectionVariables.get('candidateId')));"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Rank my applicants by a question",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/semantic/search",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "semantic",
+                "search"
+              ]
+            },
+            "description": "Role: RECRUITER. The same ranking, by the meaning of a free-text query.\nSuccess: 200 OK.",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"job_id\": \"{{jobId}}\",\n  \"query\": \"backend developer with Python and Docker\",\n  \"limit\": 5\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{recruiterToken}}",
+                  "type": "string"
+                }
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('200 OK', () => pm.response.to.have.status(200));"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Retrieve published jobs by meaning",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/semantic/retrieve",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "semantic",
+                "retrieve"
+              ]
+            },
+            "description": "Role: any signed-in user. `collection: jobs` searches READY jobs only (public data). Context source for the assistant.\nSuccess: 200 OK, `{items: [{job_id, title, score, text}]}`.",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"collection\": \"jobs\",\n  \"query\": \"Python backend role\",\n  \"limit\": 5\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{candidateToken}}",
+                  "type": "string"
+                }
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('200 OK', () => pm.response.to.have.status(200));"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Retrieve my own resume text",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/semantic/retrieve",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "semantic",
+                "retrieve"
+              ]
+            },
+            "description": "Role: CANDIDATE. `collection: resumes` is filtered to the TOKEN's candidate: nobody can read another candidate's resume.\nSuccess: 200 OK, chunks of the caller's own active resume.",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"collection\": \"resumes\",\n  \"query\": \"Python FastAPI experience\",\n  \"limit\": 3\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{candidateToken}}",
+                  "type": "string"
+                }
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('200 OK', () => pm.response.to.have.status(200));"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Retrieve resumes as the recruiter (own only)",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/semantic/retrieve",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "semantic",
+                "retrieve"
+              ]
+            },
+            "description": "Role: the recruiter, who also took the CANDIDATE role in folder 1. Resume text is filtered to the TOKEN's own candidate id, so they get only their own (they have none): never the applicant's. A user with no CANDIDATE role gets 403; recruiters rank applicants with `/semantic/search`.\nSuccess: 200 OK, `items: []`.",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"collection\": \"resumes\",\n  \"query\": \"Python\",\n  \"limit\": 3\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{recruiterToken}}",
+                  "type": "string"
+                }
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('200 OK', () => pm.response.to.have.status(200));",
+                  "pm.test(\"never another candidate's resume\", () => pm.expect(pm.response.json().items).to.eql([]));"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Ask the candidate assistant (fit check)",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/assistant/candidate",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "assistant",
+                "candidate"
+              ]
+            },
+            "description": "Role: CANDIDATE. Body: `message`, optional `job_id`, `application_id`, `conversation_id` (continue a conversation). Uses only public job data and the candidate's own data.\nSuccess: 200 `text/event-stream` (start, token..., done); 503 LLM_UNAVAILABLE before streaming if the model is down or no API key is set.",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"message\": \"Am I a good fit for this job?\",\n  \"job_id\": \"{{jobId}}\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{candidateToken}}",
+                  "type": "string"
+                }
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('streamed answer (200), or 503 LLM_UNAVAILABLE without an API key', () => { if (pm.response.code === 503) { pm.expect(pm.response.json().error.code).to.eql('LLM_UNAVAILABLE'); } else { pm.response.to.have.status(200); pm.expect(pm.response.text()).to.include('event: start'); } });"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Ask the recruiter assistant (explain a score)",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/assistant/recruiter",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "assistant",
+                "recruiter"
+              ]
+            },
+            "description": "Role: RECRUITER. Score explanations work even without the model: they are built from the Scoring breakdown (`done` carries `degraded: true`).\nSuccess: 200 `text/event-stream`.",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"message\": \"Why was this candidate ranked like this?\",\n  \"application_id\": \"{{applicationId}}\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{recruiterToken}}",
+                  "type": "string"
+                }
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('200 OK', () => pm.response.to.have.status(200));",
+                  "pm.test('the answer ends with done', () => pm.expect(pm.response.text()).to.include('event: done'));"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "My assistant conversations",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/assistant/conversations",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "assistant",
+                "conversations"
+              ]
+            },
+            "description": "Role: any signed-in user; own conversations only, newest first.\nSuccess: 200 OK, `{items: [{id, agent, title, updated_at}]}`.",
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{recruiterToken}}",
+                  "type": "string"
+                }
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('200 OK', () => pm.response.to.have.status(200));"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Rank all applicants in the background",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/assistant/jobs",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "assistant",
+                "jobs"
+              ]
+            },
+            "description": "Role: RECRUITER (job owner). Starts the orchestrator's AssistantRankingWorkflow (batches of 25). Saves `id` into `assistantJobId`.\nSuccess: 202 Accepted, `{id, status: RUNNING}`.",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"kind\": \"rank_applicants\",\n  \"job_id\": \"{{jobId}}\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{recruiterToken}}",
+                  "type": "string"
+                }
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('202 Accepted', () => pm.response.to.have.status(202));",
+                  "pm.collectionVariables.set('assistantJobId', pm.response.json().id);"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Background ranking result",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/assistant/jobs/{{assistantJobId}}",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "assistant",
+                "jobs",
+                "{{assistantJobId}}"
+              ]
+            },
+            "description": "Role: the recruiter who started it. `status` RUNNING, SUCCEEDED or FAILED; `progress {done, total}`; `result {ranking, summary}` (summary null without the model).\nSuccess: 200 OK.",
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{recruiterToken}}",
+                  "type": "string"
+                }
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('200 OK', () => pm.response.to.have.status(200));"
+                ]
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "9 Wrap up (run last)",
+      "description": "Ends the demo: close the job, try to withdraw, log out. Run after folders 1-8.",
       "item": [
         {
           "name": "Close job",
@@ -1437,7 +1950,7 @@
       ]
     },
     {
-      "name": "9 Admin",
+      "name": "10 Admin",
       "item": [
         {
           "name": "Login (admin)",
@@ -1646,7 +2159,7 @@
       }
     },
     {
-      "name": "10 Internal (service-to-service, NOT via gateway)",
+      "name": "11 Internal (service-to-service, NOT via gateway)",
       "item": [
         {
           "name": "Identity: user contact",
@@ -1798,6 +2311,64 @@
               "type": "noauth"
             }
           }
+        },
+        {
+          "name": "Semantic index: resume-to-job similarity",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "http://localhost:8009/internal/similarity?job_id={{jobId}}&candidate_id={{candidateId}}",
+              "protocol": "http",
+              "host": [
+                "localhost"
+              ],
+              "port": "8009",
+              "path": [
+                "internal",
+                "similarity"
+              ],
+              "query": [
+                {
+                  "key": "job_id",
+                  "value": "{{jobId}}"
+                },
+                {
+                  "key": "candidate_id",
+                  "value": "{{candidateId}}"
+                }
+              ]
+            },
+            "description": "Internal service-to-service endpoint. Not exposed through the gateway; no token (a read, protected by the network). Called by Scoring.\nSuccess: 200 OK, `{similarity}` 0..1; 404 if the job or resume isn't indexed.",
+            "auth": {
+              "type": "noauth"
+            }
+          }
+        },
+        {
+          "name": "Candidate: resume text (for indexing)",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "http://localhost:8004/internal/resumes/{{resumeId}}/text",
+              "protocol": "http",
+              "host": [
+                "localhost"
+              ],
+              "port": "8004",
+              "path": [
+                "internal",
+                "resumes",
+                "{{resumeId}}",
+                "text"
+              ]
+            },
+            "description": "Internal service-to-service endpoint. Not exposed through the gateway; no token. Called by the semantic index's index_resume step.\nSuccess: 200 OK, `{resume_id, candidate_id, text}`; 404 unless the resume is PARSED.",
+            "auth": {
+              "type": "noauth"
+            }
+          }
         }
       ],
       "auth": {
@@ -1885,6 +2456,10 @@
     },
     {
       "key": "candidateJti",
+      "value": ""
+    },
+    {
+      "key": "assistantJobId",
       "value": ""
     }
   ]
