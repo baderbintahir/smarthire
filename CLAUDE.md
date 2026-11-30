@@ -102,10 +102,10 @@ Update this as steps finish. Mark `[x]` only when "Done when" is verified.
 - [x] Phase 14R Review 1 changes (design v1.2, docs/architecture.html): [x] R0 plan sync · [x] R1 identity schema expand · [x] R2 chassis roles · [x] R3 identity roles/profile/events · [x] R4 refresh sessions in Redis · [x] R5 candidate · [x] R6 application · [x] R7 job/analytics/bff · [x] R8 contract migration · [x] R9 e2e + Postman
 - [x] Phase 14T Temporal replaces Kafka and Celery via an orchestrator (design v2.0 + v2.1): [x] T0 plan · [x] T1 spike · [x] T2 chassis · [x] T3 orchestrator service · [x] T4 analytics facts · [x] T5 SendEmailWorkflow · [x] T6 identity · [x] T7 resumes · [x] T8 jobs · [x] T9 applications · [x] T10 remove old path · [x] T11 e2e + docs
 - [x] Phase 15 Semantic index (on branch `part-b`, design v2.1): [x] 15.1 qdrant + scaffold · [x] 15.2 embedding provider · [x] 15.3 job vector saga step · [x] 15.4 resume vector step · [x] 15.5 search APIs · [x] 15.6 semantic score (semantic_index 17, scoring 15, candidate 85, orchestrator 33, gateway 14, workflows e2e 14)
-- [ ] Phase 16 AI assistant
-- [ ] Phase 17 Testing, docs, polish (tag v1.0)
+- [x] Phase 16 AI assistant (part-b): [x] 16.1 Claude client + breaker · [x] 16.2 tools · [x] 16.3 recruiter graph · [x] 16.4 candidate graph · [x] 16.5 SSE endpoints + conversations · [x] 16.6 ranking jobs · [x] 16.7 metrics/tracing (ai_assistant 19, orchestrator 36)
+- [x] Phase 17 Testing, docs, polish (part-b): [x] 17.1 contract tests (35) · [x] 17.2 e2e journey (1) · [x] 17.3 README · [x] 17.4 rule review; tag v1.0 pending the user's go (and 14.6)
 
-**Next step:** Phase 16 (AI assistant) on branch `part-b`: needs the user's choice of LLM provider and an API key in `.env` first. Still open: 14.6 (screenshots, tag v0.1-core).
+**Next step:** all phases built on branch `part-b`. Open: the user adds `ANTHROPIC_API_KEY` (and optionally `LLM_MODEL`) to `.env` + `.env.example` (Claude can't edit `.env*`), merge part-b into main, tags v0.1-core (needs 14.6 screenshots) and v1.0.
 
 ## Decisions & notes
 (Append facts future sessions need that aren't obvious from the code, e.g.
@@ -851,3 +851,28 @@ chosen library variants, deviations from the plan, ports changed, known TODOs.)
   -> score = 0.8 rule + 0.2 x 100 x similarity (SEMANTIC_WEIGHT); missing/down -> rule score alone. No workflow was
   running when the steps were added (checked with `temporal workflow list`); otherwise use workflow.patched().
   Removed a duplicate `bff` route from apisix.yaml.
+- PHASE 16 (2026-11-30, part-b): services/ai_assistant (port 8010, Mongo db `assistant`, Redis denylist; gateway route
+  `assistant` existed, read timeout 300 s). Layout: api/{assistant,internal}.py, graphs/agents.py (LangGraph StateGraph
+  classify -> gather -> generate; tokens leave via langgraph.config.get_stream_writer, the API reads
+  graph.astream(..., stream_mode=["custom","updates"])), services/{llm,tools,chat,assistant_jobs}.py,
+  domain/{intents,prompts,ranking}.py, repositories/{conversations,assistant_jobs}.py, metrics.py. LLM: Claude via the
+  official `anthropic` SDK (2.x), `client.beta.messages.stream(model, max_tokens, system, messages,
+  output_config={"effort": LLM_EFFORT}, betas=["server-side-fallback-2026-07-01"], fallbacks="default")`; default
+  model claude-opus-5-5 (LLM_MODEL), effort low, max_tokens 8000, timeout 60 s, max_retries 1. DEVIATION: the plan's
+  LangChain multi-provider factory -> one provider behind the `LLM` protocol (+ FakeLLM for tests). No key: the SDK
+  raises TypeError("Could not resolve authentication...") at CALL time -> mapped to LLMUnavailable. Guarded = breaker
+  (3 failures / 30 s) + span `llm.stream` + metrics. Intents are RULES (domain/intents.py), not a model call.
+  Degraded: breaker open -> 503 LLM_UNAVAILABLE before streaming, except explain_ranking (template from the Scoring
+  breakdown, `degraded: true`). Tools: public APIs with the user's token; internal reads (structured job, score,
+  similarity) only after a public check. Usage fact: orchestrator action `record-assistant-usage`
+  (AssistantUsageWorkflow, commit = record_fact) fired in a background task after `done`. Ranking jobs: action
+  `rank-applicants` (AssistantRankingWorkflow: create -> rank_batch per 25 -> finish/fail). Live: no ANTHROPIC_API_KEY
+  set yet, so live runs exercise the degraded path. Grafana Business dashboard: 2 assistant panels.
+- PHASE 17 (part-b): `make test-contracts` (tests/contracts: AST-parses every call()/ServiceCall() in the orchestrator's
+  workflows and checks METHOD + path against each service's create_app().openapi(); placeholder env for required
+  settings; FastAPI here keeps included routers as lazy `_IncludedRouter`, so app.routes is NOT usable), `make test-e2e`
+  (tests/e2e/test_journey.py, reuses tests/workflows helpers; passes with or without a model key). Gateway: the
+  "not deployed -> JSON 503" test now uses a self-test route `/api/_selftest/not-deployed` (upstream
+  not-deployed.invalid). Fixed: orchestrator actions.py reads the stored future on WorkflowAlreadyStartedError too
+  ("Future exception was never retrieved" log). Rule review: routers in semantic_index/ai_assistant no longer call
+  repositories directly. README's `make up` line no longer mentions Kafka topics/schemas.

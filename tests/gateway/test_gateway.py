@@ -77,7 +77,8 @@ def test_unknown_path_is_json_404():
 
 def test_service_not_deployed_is_json_503():
     _, token = new_user()  # authenticated route: the token is checked before the upstream is tried
-    r = httpx.get(f"{GATEWAY}/api/assistant", headers=bearer(token))  # no AI assistant until Phase 16
+    # A self-test route whose upstream name never resolves (every real service is deployed since Phase 16)
+    r = httpx.get(f"{GATEWAY}/api/_selftest/not-deployed", headers=bearer(token))
     assert r.status_code == 503
     assert r.json()["error"]["code"] == "SERVICE_UNAVAILABLE"
 

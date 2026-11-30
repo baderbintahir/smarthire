@@ -385,6 +385,33 @@ services:
       retries: 5
       start_period: 120s                           # first start downloads the model
 
+  ai_assistant:                                    # Phase 16: recruiter + candidate assistants (SSE), ranking jobs
+    build:
+      context: .
+      dockerfile: services/ai_assistant/Dockerfile
+    environment:
+      SERVICE_NAME: ai_assistant
+      TRACING_ENABLED: "true"
+      PORT: "8010"
+      MONGO_URL: mongodb://mongo:27017/?directConnection=true
+      REDIS_URL: redis://redis:6379/0              # token denylist
+      LLM_PROVIDER: anthropic                      # Claude via the official SDK
+      LLM_MODEL: ${LLM_MODEL:-claude-opus-5-5}
+      ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}    # from .env; empty -> the assistant answers 503 LLM_UNAVAILABLE
+      FORWARDED_ALLOW_IPS: 172.30.0.10
+    ports:
+      - "127.0.0.1:8010:8010"                      # debugging only: clients go through the gateway
+    depends_on:
+      mongo:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8010/health/live')"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+
   orchestrator:                                    # design v2.1: runs every workflow, the only Temporal client
     build:
       context: .

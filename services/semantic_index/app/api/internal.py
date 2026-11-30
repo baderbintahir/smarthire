@@ -15,7 +15,6 @@ from pydantic import BaseModel
 from smarthire_common.internal import idempotency_key
 from smarthire_common.service_auth import require_orchestrator
 
-from app.repositories import vectors
 from app.services import indexing, search
 
 router = APIRouter(prefix="/internal", tags=["internal"])
@@ -37,13 +36,12 @@ async def index_job_vector(job_id: uuid.UUID, version: int, body: JobContent) ->
 
 @router.delete("/job-vectors/{job_id}/{version}", status_code=status.HTTP_204_NO_CONTENT, dependencies=STEP)
 async def delete_job_vector(job_id: uuid.UUID, version: int):
-    await vectors.delete_job_version(str(job_id), version)  # deleting what isn't there is fine (a repeated step)
+    await indexing.delete_job_version(str(job_id), version)
 
 
 @router.post("/job-vectors/{job_id}/close", dependencies=STEP)
 async def close_job_vectors(job_id: uuid.UUID) -> dict:
-    await vectors.set_job_status(str(job_id), "CLOSED")  # retrieval shows READY jobs only
-    return {"job_id": str(job_id), "status": "CLOSED"}
+    return await indexing.close_job(str(job_id))
 
 
 @router.put("/resume-vectors/{resume_id}", dependencies=STEP)

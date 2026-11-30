@@ -22,6 +22,7 @@ scrape_configs:
       - { names: [notification], type: A, port: 8007 }
       - { names: [analytics], type: A, port: 8008 }
       - { names: [semantic_index], type: A, port: 8009 }
+      - { names: [ai_assistant], type: A, port: 8010 }
       - { names: [bff_web], type: A, port: 8011 }
       - { names: [orchestrator], type: A, port: 8012 }   # design v2.1: 2 replicas, both scraped
       - { names: [candidate-parser], type: A, port: 8004 }

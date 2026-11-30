@@ -21,9 +21,10 @@ Read the docs as a website: **https://baderbintahir.github.io/smarthire/** (arch
 ## Architecture in one paragraph
 
 Clients call **Apache APISIX** (`:8000`), which verifies the JWT, checks revocation in Redis and applies rate
-limits. Behind it, ten FastAPI services each own their data (one Postgres schema and DB user per service, a
+limits. Behind it, eleven FastAPI services each own their data (one Postgres schema and DB user per service, a
 MongoDB database, or Qdrant): identity, job, job_enrichment, candidate, application, scoring, notification, analytics,
-semantic_index (search by meaning, Part B) and bff_web. Another service, the **orchestrator**, runs every workflow on **Temporal** and is the only part that
+semantic_index (search by meaning), ai_assistant (recruiter and candidate assistants on Claude, streamed over SSE)
+and bff_web. Another service, the **orchestrator**, runs every workflow on **Temporal** and is the only part that
 talks to it: a change other services react to (register, publish, apply, ...) is the first step of a workflow, the
 caller waits for it, and every later step (profiles, scores, emails, analytics facts) is an HTTP call to the owning
 service's `/internal/*` endpoint, retried until done. If the orchestrator or Temporal is down, the request gets 503
@@ -37,7 +38,9 @@ Prerequisites: Docker with Compose, Python 3.12 and [uv](https://docs.astral.sh/
 ```bash
 cp .env.example .env      # then fill in the passwords (placeholders only in the example)
 make keys                 # Identity's token key + the orchestrator's token and payload keys (secrets/, gitignored)
-make up                   # build and start everything; creates topics and registers event schemas
+# optional: ANTHROPIC_API_KEY=... in .env for the AI assistant (without it the assistant answers 503,
+#           score explanations still work, and every hiring flow is unaffected)
+make up                   # build and start everything (the first start also downloads the embedding model)
 make ps                   # wait until the services are healthy
 ```
 
@@ -101,6 +104,8 @@ make test s=identity      # one service's tests (real Postgres/Redis in throwawa
 make test s=common        # the shared library, libs/smarthire_common
 make test-gateway         # gateway checks against the running stack
 make test-workflows       # workflows end to end against the running stack
+make test-e2e             # the whole journey through the gateway, AI assistant included
+make test-contracts       # every orchestrator workflow step matches a real endpoint (no stack needed)
 ```
 
 `make help` lists everything else (migrations, logs, load and chaos tests).

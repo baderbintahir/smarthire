@@ -35,3 +35,12 @@ async def index_resume(resume_id: str) -> dict:
     vectors_ = await get_embedder().embed(pieces) if pieces else []
     await vectors.replace_resume(candidate_id, resume_id, uploaded_ms, list(zip(pieces, vectors_)))
     return {"resume_id": resume_id, "chunks": len(pieces), "superseded": False}
+
+
+async def delete_job_version(job_id: str, version: int) -> None:
+    await vectors.delete_job_version(job_id, version)  # deleting what isn't there is fine (a repeated step)
+
+
+async def close_job(job_id: str) -> dict:
+    await vectors.set_job_status(job_id, "CLOSED")  # retrieval shows READY jobs only
+    return {"job_id": job_id, "status": "CLOSED"}

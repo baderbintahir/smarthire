@@ -1062,57 +1062,51 @@ Scoring asks `GET /internal/similarity?job_id&candidate_id` (best resume chunk v
 
 **Goal:** a recruiter assistant and a candidate guidance assistant that stream answers, never block users, and never leak data.
 
-**Concepts to learn first:** LLM basics (tokens, context window, temperature); RAG (retrieval-augmented generation); LangGraph nodes, edges, state, tools; Server-Sent Events.
+**Concepts to learn first:** LLM basics (tokens, context window); RAG (retrieval-augmented generation); LangGraph nodes, edges, state; Server-Sent Events; circuit breakers.
 
 ### Online vs offline paths (see Appendix F.5)
 | Path | When | How |
 | --- | --- | --- |
-| **Online** | A user is waiting for an answer | SSE streaming (Steps 16.1, 16.5); retrieval only, no heavy work; strict LLM timeout + circuit breaker |
+| **Online** | A user is waiting for an answer | SSE streaming; tools read only what the user may see; 60 s model timeout + circuit breaker (3 failures -> fail fast 30 s) |
 | **Offline: background jobs** | Work too big to wait for (rank 400 applicants) | 202 + job id; an orchestrator workflow in batches (Step 16.6, design v2.1); client polls |
 | **Offline: prepared ahead** | Make online answers fast | Embeddings computed when data changes (Phase 15: workflow steps `index_job_vector`, `index_resume`), never at question time |
 | **Degraded** | LLM provider down | Breaker opens: fail fast with 503 + clear message; fall back to non-LLM answers where possible (e.g. ranking explained from the Scoring breakdown); hiring flows unaffected |
 
 ### Step 16.1 — Scaffold and LLM client
-Scaffold `services/ai_assistant` (MongoDB for conversations). Create an LLM client factory (OpenAI / Groq / Anthropic via LangChain chat models) chosen by config, with the API key from env. Wrap calls in a circuit breaker and timeouts.
-
-> **Prompt:** "Create an LLM client factory supporting OpenAI, Groq, and Anthropic chat models via LangChain, selected by env config, wrapped with a timeout and a circuit breaker. Add a /assistant/ping endpoint that streams a short reply over SSE. Explain how SSE works."
-
-**Commit:** `feat(assistant): add LLM client and SSE streaming`
+`services/ai_assistant` (port 8010; MongoDB `assistant`; Redis for the token denylist). The model is **Claude through the official Anthropic SDK** (`claude-opus-5-5` by default, `LLM_MODEL`; effort `low` for chat; streamed with `messages.stream`). Server-side refusal fallback (`fallbacks: "default"`, beta `server-side-fallback-2026-07-01`) is on. The key comes from `ANTHROPIC_API_KEY` in `.env`; with no key, every model call is "unavailable" (503), never a crash. A `Guarded` wrapper adds the circuit breaker, a span and the metrics. `LLM_PROVIDER=fake` is for tests. DEVIATION: the plan's multi-provider LangChain chat models became one provider behind a small `LLM` interface (another provider is one more class).
 
 ### Step 16.2 — Tools
-Implement tools as plain async functions that call services with the **user's token** forwarded:
-- `get_job(job_id)`, `get_structured_job(job_id)`
-- `get_applicants(job_id)` (recruiter only)
-- `get_candidate_profile(candidate_id)`
-- `get_score(application_id)`
-- `semantic_retrieve(collection, query)`: `POST /semantic/retrieve` (Phase 15). The semantic index applies the filters from the token itself
-
-Every tool enforces filters from the JWT (candidate_id for candidates, recruiter_id for recruiters), never from the user's message.
+Plain async functions (`app/services/tools.py`). They call PUBLIC endpoints with the **user's token** (`get_job`, `get_applicants`, `get_application`, `get_candidate_profile`, `my_profile`, `search_applicants`, `semantic_retrieve`), so each service's own permission checks decide what is visible. INTERNAL reads (`get_structured_job`, `get_score`, `similarity`) only run after a public call with the user's token proved access. No filter ever comes from the user's message.
 
 ### Step 16.3 — Recruiter agent (LangGraph)
-Graph: classify intent → (shortlist | summarize resume | optimize JD | explain ranking) → gather context with tools → generate → stream.
-- Ranking explanations use the Scoring breakdown (matched and missing skills), not free invention.
+Graph `classify → gather → generate` (`app/graphs/agents.py`). The intent comes from rules (instant, free, testable, works without the model): shortlist | summarize_resume | optimize_jd | explain_ranking | general. The generate node streams tokens through LangGraph's stream writer. Ranking explanations use the Scoring breakdown.
 
 ### Step 16.4 — Candidate guidance agent
-Intents: fit check, application improvement, requirement explanation. Context: the job (public data) and the candidate's **own** profile only.
+Intents fit_check | improve_application | explain_requirements | general. Context: public job data and the candidate's **own** profile, resume chunks (retrieval filtered by the token) and similarity. The candidate agent has no applicant tool.
 
-**Break it:** as a candidate, ask "Show me the other applicants for this job." Confirm no other candidate data is retrievable.
+**Break it:** as a candidate, ask "Show me the other applicants for this job." Nothing about other applicants is gathered (a test checks that no applicant endpoint was called).
 
 ### Step 16.5 — Endpoints and conversation storage
-- `POST /assistant/recruiter` and `POST /assistant/candidate`: SSE streaming responses.
-- Store conversations and messages in the separate `conversations` and `messages` collections from **Appendix E.11** (no unbounded arrays).
-- After each answer, record the `AssistantQueryCompleted` fact (user role, intent, tokens, latency) through Analytics' `POST /internal/facts` (design v2.0: no outbox). Because nobody else reacts to it, a direct internal call is enough.
+- `POST /assistant/recruiter` (RECRUITER) and `POST /assistant/candidate` (CANDIDATE): SSE events `start`, `token`, `done` (or `error`). Refusals happen BEFORE the stream as JSON: unknown conversation 404, model unavailable 503 `LLM_UNAVAILABLE` (except explain_ranking, which degrades).
+- `GET /assistant/conversations[/{id}]`, owner only. Conversations and messages are separate collections (E.11).
+- After each answer, the `AssistantQueryCompleted` fact goes through the orchestrator's **`record-assistant-usage`** action (only workflows record facts, design v2.0). It runs in the background and is best effort.
 
 ### Step 16.6 — Long-running assistant jobs
-`POST /assistant/jobs` (for example, "rank all 400 applicants for job X") returns 202 + job_id and runs as a Temporal workflow (batching scoring and summarization). `GET /assistant/jobs/{id}` returns progress and results.
+`POST /assistant/jobs {kind: "rank_applicants", job_id}` reads the applicants with the recruiter's token, then starts the orchestrator's **`AssistantRankingWorkflow`** and returns 202 + id:
+1. Commit: create the job document.
+2. One `rank_batch` step per 25 applications (score + similarity, idempotent `$set` by application id).
+3. `finish`: order, plus a model summary of the top 10 if the model is up.
+
+`GET /assistant/jobs/{id}` (owner) shows progress and result.
 
 ### Step 16.7 — AI usage metrics and tracing
-- Analytics consumes `AssistantQueryCompleted`: recruiter queries, candidate queries, summaries generated.
-- Spans for each graph node and LLM call with token counts and model name; Grafana panel for LLM latency and tokens.
+- Analytics already applies `AssistantQueryCompleted` (`ai_usage_daily`: role, QUERY/SUMMARY).
+- Spans `assistant.classify`, `assistant.gather` and `llm.stream` (model, input/output tokens).
+- Metrics `assistant_llm_latency_seconds`, `assistant_llm_tokens_total`, `assistant_llm_calls_total{outcome}`, `assistant_queries_total{agent,intent,outcome}`; two Grafana panels on the Business dashboard.
 
-**Done when:** both assistants stream answers through the gateway, long jobs run in the background, and AI usage metrics appear. **Break it:** block the LLM provider (wrong API key or no network): the assistant answers 503 within its timeout, the ranking explanation still works from the Scoring breakdown, and applications keep flowing.
+**Done when:** both assistants stream through the gateway, long jobs run in the background, and usage facts reach Analytics. **Break it:** no or wrong API key. The assistant answers 503 within its timeout, the breaker then fails fast, the ranking explanation still works from the Scoring breakdown (`degraded: true`), and applications keep flowing (`make test-e2e` checks this with no key).
 
-**Commit:** `feat(assistant): add recruiter and candidate agents`
+**Commit:** `feat(assistant): recruiter and candidate agents, ranking jobs, usage facts (Phase 16)`
 
 ---
 
@@ -1129,6 +1123,8 @@ Include: overview, architecture diagram, how to run (`make up`), service list wi
 
 ### Step 17.4 — Final review with Claude
 Ask Claude to review the whole repository against `CLAUDE.md`'s architecture rules and list violations. Fix them.
+
+**Done (2026-11-30):** `make test-contracts` (every orchestrator step vs the owning service's OpenAPI, no stack needed), `make test-e2e` (the whole journey through the gateway, assistant included), README updated. The review found two routers calling repositories directly (semantic_index, ai_assistant): moved behind services.
 
 **Commit and tag:** `v1.0`
 
@@ -1184,6 +1180,8 @@ Services start actions with `POST /actions/{action}` on the orchestrator; every 
 | upload-resume | Candidate | ResumeProcessingWorkflow | resume-{resume} | POST candidate /internal/resumes |
 | apply | Application | ApplicationWorkflow | application-{job}-{candidate} | POST application /internal/applications |
 | change-stage, decide, withdraw | Application | ApplicationActionWorkflow | stage-{app}-v{version}, decision-{app}, withdraw-{app} | POST application /internal/applications/{id}/... |
+| record-assistant-usage | AI Assistant | AssistantUsageWorkflow | assistant-usage-{message} | POST analytics /internal/facts (AssistantQueryCompleted) |
+| rank-applicants | AI Assistant | AssistantRankingWorkflow | assistant-job-{assistant job} | POST ai_assistant /internal/assistant-jobs, then one rank_batch step per 25 applications, finish |
 | (child of the above) | | SendEmailWorkflow | email-{parent id}-{template} | none |
 
 # Appendix B — Temporal task queues
@@ -1191,7 +1189,7 @@ Services start actions with `POST /actions/{action}` on the orchestrator; every 
 | Task queue | Worker lives in | Runs |
 | --- | --- | --- |
 | orchestrator-tq | orchestrator (2 replicas) | every workflow; the one activity `call_service` (an HTTP call to a service's /internal/* endpoint) |
-| (none for Part B) | | Phase 15's steps are orchestrator steps (`index_job_vector`, `delete_job_vector`, `close_job_vectors`, `index_resume`) on orchestrator-tq; Phase 16's long jobs will be orchestrator workflows too |
+| (none for Part B) | | Phase 15's steps (`index_job_vector`, `delete_job_vector`, `close_job_vectors`, `index_resume`) and Phase 16's workflows (`AssistantUsageWorkflow`, `AssistantRankingWorkflow`) all run on orchestrator-tq |
 
 # Appendix C — Reusable prompts for Claude
 

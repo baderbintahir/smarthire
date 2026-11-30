@@ -42,4 +42,7 @@ ACTIONS: dict[str, Action] = {
     "change-stage": Action("ApplicationActionWorkflow", lambda k: f"stage-{k['application_id']}-v{k['version']}"),
     "decide": Action("ApplicationActionWorkflow", lambda k: f"decision-{k['application_id']}"),
     "withdraw": Action("ApplicationActionWorkflow", lambda k: f"withdraw-{k['application_id']}"),
+    # AI assistant (Phase 16): a usage fact per answer; background ranking jobs
+    "record-assistant-usage": Action("AssistantUsageWorkflow", lambda k: f"assistant-usage-{k['message_id']}"),
+    "rank-applicants": Action("AssistantRankingWorkflow", lambda k: f"assistant-job-{k['assistant_job_id']}"),
 }

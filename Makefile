@@ -4,7 +4,7 @@
 .DEFAULT_GOAL := help
 
 # Targets are actions, not files: always run them even if a file/folder of that name exists
-.PHONY: help up down ps logs migrate test test-gateway test-workflows load-setup load-test load-verify chaos api-walkthrough keys check-s
+.PHONY: help up down ps logs migrate test test-gateway test-workflows test-e2e test-contracts load-setup load-test load-verify chaos api-walkthrough keys check-s
 
 # Where a service's code lives: s=common is the shared library, anything else is services/<s>
 SERVICE_DIR = $(if $(filter common,$(s)),libs/smarthire_common,services/$(s))
@@ -35,6 +35,12 @@ test-gateway: ## Check the gateway (APISIX) config against the RUNNING stack (ma
 
 test-workflows: ## Check workflows end to end against the RUNNING stack (make up first)
 	uv run --no-project --with pytest --with httpx --with pypdf --with python-docx pytest tests/workflows -q
+
+test-contracts: ## Every orchestrator step matches a real endpoint of its service (no stack needed)
+	uv run --no-project --with pytest pytest tests/contracts -q
+
+test-e2e: ## The whole journey through the gateway, assistant included (RUNNING stack)
+	uv run --no-project --with pytest --with httpx --with pypdf --with python-docx pytest tests/e2e -q
 
 LOAD = uv run --no-project --with httpx --with locust
 load-setup: ## Load test data: n candidates (default 500) with parsed resumes + 5 jobs (Step 14.4)

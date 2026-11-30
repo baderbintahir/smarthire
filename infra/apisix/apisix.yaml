@@ -131,6 +131,10 @@ upstreams:
         healthy: { http_statuses: [200, 201, 202, 204], successes: 3 }
         unhealthy: { http_statuses: [502, 504], http_failures: 3, tcp_failures: 2, timeouts: 3 }
 
+  - id: not_deployed                                 # gateway self-test only: a name that never resolves
+    type: roundrobin
+    nodes: { "not-deployed.invalid:80": 1 }
+    timeout: { connect: 2, send: 5, read: 5 }
 # ---------------------------------------------------------------- reusable plugin bundles
 plugin_configs:
   # Protected routes: verify the JWT, check revocation, then rate-limit per user.
@@ -295,6 +299,11 @@ routes:
     plugin_config_id: authenticated
     plugins:
       proxy-rewrite: { regex_uri: ["^/api/(.*)", "/$1"] }
+
+  - id: selftest-not-deployed                    # proves "service not deployed" -> our JSON 503 (gateway tests)
+    uri: /api/_selftest/not-deployed
+    upstream_id: not_deployed
+    plugin_config_id: authenticated
 
   - id: assistant                                # SSE: see Step 4.5 notes in CLAUDE.md
     uris: [/api/assistant, /api/assistant/*]

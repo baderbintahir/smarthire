@@ -60,6 +60,8 @@ async def run_action(action: str, body: ActionRequest, request: Request) -> dict
             rpc_timeout=timedelta(seconds=settings.commit_wait_seconds),
         )
     except WorkflowAlreadyStartedError:
+        with contextlib.suppress(Exception):
+            await operation.workflow_handle()  # read the stored error too, else asyncio logs "never retrieved"
         return await _answer_from_finished_workflow(client, workflow_id, spec, body.input)
     except WorkflowUpdateFailedError as err:
         cause = err.cause
