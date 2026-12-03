@@ -111,10 +111,12 @@ async def test_without_the_semantic_index_the_rule_score_counts_alone(stores, op
     assert result["score"] == 90.0 and result["breakdown"]["semantic_score"] is None
 
 
-async def test_running_twice_keeps_one_score(stores):
+async def test_running_twice_keeps_one_score_and_one_event(stores):
     await run()
-    await run()  # the orchestrator re-ran the step after a lost answer
+    await run()  # Temporal re-ran the step after a lost answer
     assert await mongo.get_db()["scores"].count_documents({}) == 1
+    [event] = await mongo.get_db()["outbox"].find().to_list()  # CandidateScored, for Analytics
+    assert event["event_type"] == "CandidateScored" and event["payload"]["payload"]["application_id"] == APP
 
 
 async def test_unparsed_resume_is_503_so_the_step_retries(stores):
@@ -136,19 +138,16 @@ async def test_peer_outage_is_503(stores):
         await run(candidate_down=True)
 
 
-def test_read_api_and_internal_endpoint(settings):
+def test_read_api_and_the_activity(settings):
     from fastapi.testclient import TestClient
-    from smarthire_common.testing import ServiceTokenFactory
 
     from app.main import create_app
+    from app.workflows.activities import ScoringActivities
 
-    service_tokens = ServiceTokenFactory()
-    with TestClient(create_app(settings, peer_transport=fake_peers(),
-                               service_key_provider=service_tokens.key_provider)) as client:
+    activity = ScoringActivities(settings).score_application
+    with TestClient(create_app(settings, peer_transport=fake_peers())) as client:
         assert client.get("/scores/unknown").status_code == 404
         assert client.get("/health/ready").json()["checks"] == {"mongo": "ok"}
         body = {"application_id": APP, "candidate_id": CANDIDATE, "job_id": JOB, "min_experience_years": 2.0}
-        assert client.post("/internal/scores", json=body, headers={"Idempotency-Key": "k"}).status_code == 401
-        r = client.post("/internal/scores", json=body, headers=service_tokens.headers())
-        assert r.status_code == 200 and r.json()["score"] == 90.0
+        assert client.portal.call(activity, body)["score"] == 90.0  # as the Temporal worker runs it
         assert client.get(f"/scores/{APP}").json()["score"] == 90.0

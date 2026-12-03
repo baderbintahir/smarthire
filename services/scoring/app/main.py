@@ -1,8 +1,6 @@
 from contextlib import asynccontextmanager
 
-from fastapi import Depends, FastAPI
-from pydantic import BaseModel
-from smarthire_common.auth import JWKSClient, KeyProvider
+from fastapi import FastAPI
 from smarthire_common.background import stop_tasks
 from smarthire_common.errors import NotFoundError, register_exception_handlers
 from smarthire_common.health import health_router, register_readiness_check
@@ -10,28 +8,19 @@ from smarthire_common.logging import setup_logging
 from smarthire_common.metrics import setup_metrics
 from smarthire_common.middleware import RequestIdMiddleware
 from smarthire_common.mongo import close_mongo, init_mongo, mongo_ping_check
-from smarthire_common.internal import idempotency_key
+from smarthire_common.mongo_outbox import ensure_outbox_indexes, start_mongo_outbox_relay
 from smarthire_common.retention import start_retention
-from smarthire_common.service_auth import close_service_auth, init_service_auth, require_orchestrator
 from smarthire_common.telemetry import flush_tracing, setup_tracing
+from smarthire_common.workflows import start_activity_worker
 
 from app import maintenance
 from app.config import Settings
 from app.repositories import peers, scores
-from app.services import scoring
+from app.workflows.activities import ScoringActivities
 
 
-class ScoreRequest(BaseModel):
-    application_id: str
-    candidate_id: str
-    job_id: str
-    min_experience_years: float | None = None
-
-
-def create_app(settings: Settings | None = None, *, peer_transport=None,
-               service_key_provider: KeyProvider | None = None) -> FastAPI:
-    """peer_transport lets tests replace the Candidate/Enrichment APIs; service_key_provider the
-    orchestrator's JWKS."""
+def create_app(settings: Settings | None = None, *, peer_transport=None) -> FastAPI:
+    """peer_transport lets tests replace the Candidate/Enrichment/Semantic APIs."""
     settings = settings or Settings()
     setup_logging(settings.service_name, settings.log_level)
 
@@ -39,15 +28,17 @@ def create_app(settings: Settings | None = None, *, peer_transport=None,
     async def lifespan(app: FastAPI):
         init_mongo(settings.mongo_url, settings.mongo_database)
         await scores.ensure_indexes()
+        await ensure_outbox_indexes()
         peers.init_peers(settings.candidate_url, settings.enrichment_url, settings.semantic_url, transport=peer_transport)
         register_readiness_check("mongo", mongo_ping_check)
-        # Design v2.1: no Temporal worker, no outbox. The orchestrator's ApplicationWorkflow calls
-        # POST /internal/scores and records CandidateScored as an analytics fact itself
-        init_service_auth(service_key_provider or JWKSClient(settings.orchestrator_jwks_url))
+        # Design v3.0: ApplicationWorkflow's score_application step runs here (scoring-tq); CandidateScored
+        # leaves through the Mongo outbox for Analytics
         tasks = start_retention(maintenance.JOBS)  # E.14 clean-up, daily (Step 14.3b)
+        tasks += start_activity_worker(settings, ScoringActivities(settings).all())
+        if settings.kafka_enabled:
+            tasks.append(start_mongo_outbox_relay(settings))
         yield
         await stop_tasks(*tasks)
-        await close_service_auth()
         await peers.close_peers()
         await close_mongo()
         flush_tracing()  # send spans still queued for Jaeger
@@ -67,12 +58,5 @@ def create_app(settings: Settings | None = None, *, peer_transport=None,
         if doc is None:
             raise NotFoundError("No score for this application", code="SCORE_NOT_FOUND")
         return {"application_id": doc.pop("_id"), **doc}
-
-    @app.post("/internal/scores", tags=["internal"], dependencies=[Depends(require_orchestrator),
-                                                                   Depends(idempotency_key)])
-    async def score_application(body: ScoreRequest) -> dict:
-        """The score_application step (design v2.1): 422 CANNOT_SCORE is final, 503 means try again later."""
-        return await scoring.score_application(body.application_id, body.candidate_id, body.job_id,
-                                               body.min_experience_years, semantic_weight=settings.semantic_weight)
 
     return app
