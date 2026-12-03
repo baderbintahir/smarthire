@@ -1,12 +1,13 @@
-"""Use cases for applications (Steps 8.3-8.5). Design v2.1: every change others react to (apply, stage,
-decision, withdraw) runs as an orchestrator workflow; these functions check who may do what, answer the
-friendly errors, then ask the orchestrator, whose first step is our own /internal/applications/* (steps.py).
+"""Use cases for applications (Steps 8.3-8.5). Design v3.0: every change others react to (apply, stage,
+decision, withdraw) runs as one of the orchestrator's workflows, started here BY NAME; these functions check
+who may do what, answer the friendly errors, then start it. Its first step is our own activity (steps.py).
 Views and notes are plain reads and writes."""
 
 import uuid
 from datetime import UTC, datetime
 
 from smarthire_common.auth import CurrentUser
+from smarthire_common.workflow_ids import workflow_id
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.domain import applications as rules
@@ -39,7 +40,7 @@ def _job_facts(job: JobReplica | None) -> rules.JobFacts | None:
 # ---------------------------------------------------------------- 8.3 submit
 
 
-async def submit(session: AsyncSession, orchestrator, user: CurrentUser, job_id: uuid.UUID, *,
+async def submit(session: AsyncSession, workflows, user: CurrentUser, job_id: uuid.UUID, *,
                  application_id: uuid.UUID, authorization: str, candidates: CandidateClient) -> dict:
     """Steps 3-6 of the apply flow (1, 2 and 7, idempotency and role, are in apply / the router)."""
     # 3. The job is open: checked in OUR replica, no call to the Job service
@@ -48,15 +49,18 @@ async def submit(session: AsyncSession, orchestrator, user: CurrentUser, job_id:
     rules.check_not_own_job(job.recruiter_id, user.user_id)  # before calling Candidate: cheap rules first
 
     # 4. The candidate may apply: complete profile, and every eligibility rule passes. Checked HERE: it
-    #    needs the user's own token for Candidate, which never travels through the orchestrator
+    #    needs the user's own token for Candidate, which never travels through a workflow
     candidate = await candidates.facts(authorization)
     rules.check_profile(candidate, user.name)
     rules.check_eligible(job.eligibility_rules, candidate)
-    await session.rollback()  # hold no transaction while the orchestrator calls us back
+    await session.rollback()  # hold no connection while our own commit activity needs one from the same pool
 
-    # 5-6. ApplicationWorkflow: its commit step (steps.submit) locks the quota and inserts, once
-    result = await orchestrator.run_action(
-        "apply", key={"job_id": str(job_id), "candidate_id": str(user.user_id)},
+    # 5-6. ApplicationWorkflow: its commit step (steps.submit) locks the quota and inserts, once. One per
+    #      candidate and job: a second apply attaches to the first (same id) and is told ALREADY_APPLIED
+    result = await workflows.run(
+        "ApplicationWorkflow", id=workflow_id("application", job_id, user.user_id),
+        same_request=lambda request, stored: stored["application"]["id"] == request["application"]["id"],
+        duplicate=("ALREADY_APPLIED", "You have already applied to this job"),
         input={"application": {"id": str(application_id), "job_id": str(job_id), "candidate_id": str(user.user_id),
                                "candidate_name": user.name.strip()}})
     return result["application"]
@@ -117,29 +121,29 @@ async def _load_as_recruiter(session, application_id, user) -> tuple[Application
 
 
 async def _reload(session: AsyncSession, application_id: uuid.UUID) -> tuple[Application, JobReplica]:
-    session.expire_all()  # the orchestrator's step changed the row in another transaction
+    session.expire_all()  # the workflow's step (our activity) changed the row in another transaction
     return await repo.get_with_job(session, application_id)
 
 
-async def change_stage(session: AsyncSession, orchestrator, user: CurrentUser, application_id: uuid.UUID, *,
+async def change_stage(session: AsyncSession, workflows, user: CurrentUser, application_id: uuid.UUID, *,
                        to_stage: str, version: int, reason: str | None) -> tuple[Application, JobReplica]:
     application, job = await _load_as_recruiter(session, application_id, user)
     rules.check_stage_change(application.status, application.current_stage, to_stage, job.stages)
     await session.rollback()
-    await orchestrator.run_action(
-        "change-stage", key={"application_id": str(application_id), "version": version},
+    await workflows.run(  # the version is in the id: moving it again later is a new change
+        "ApplicationActionWorkflow", id=workflow_id("stage", application_id, version),
         input={"application_id": str(application_id), "to_stage": to_stage, "version": version, "reason": reason,
                "actor_id": str(user.user_id)})
     return await _reload(session, application_id)
 
 
-async def decide(session: AsyncSession, orchestrator, user: CurrentUser, application_id: uuid.UUID, *,
+async def decide(session: AsyncSession, workflows, user: CurrentUser, application_id: uuid.UUID, *,
                  decision: str, version: int, reason: str | None) -> tuple[Application, JobReplica]:
     application, job = await _load_as_recruiter(session, application_id, user)
     rules.check_decision(application.status, decision)
     await session.rollback()
-    await orchestrator.run_action(
-        "decide", key={"application_id": str(application_id)},
+    await workflows.run(  # a decision is final: one per application
+        "ApplicationActionWorkflow", id=workflow_id("decision", application_id),
         input={"application_id": str(application_id), "decision": decision, "version": version, "reason": reason,
                "actor_id": str(user.user_id)})
     return await _reload(session, application_id)
@@ -157,7 +161,7 @@ async def add_note(session: AsyncSession, user: CurrentUser, application_id: uui
     return note
 
 
-async def withdraw(session: AsyncSession, orchestrator, user: CurrentUser,
+async def withdraw(session: AsyncSession, workflows, user: CurrentUser,
                    application_id: uuid.UUID) -> tuple[Application, JobReplica]:
     application, job, relation = await _load_visible_to(session, application_id, user)
     if relation != "candidate":
@@ -166,13 +170,13 @@ async def withdraw(session: AsyncSession, orchestrator, user: CurrentUser,
     job_id = application.job_id  # read before the rollback (it expires ORM objects)
     await session.rollback()
     # ApplicationActionWorkflow: withdraws (quota freed), then tells the running ApplicationWorkflow to stop
-    await orchestrator.run_action("withdraw", key={"application_id": str(application_id)},
-                                  input={"application_id": str(application_id), "job_id": str(job_id),
-                                         "candidate_id": str(user.user_id)})
+    await workflows.run("ApplicationActionWorkflow", id=workflow_id("withdraw", application_id),
+                        input={"application_id": str(application_id), "job_id": str(job_id),
+                               "candidate_id": str(user.user_id)})
     return await _reload(session, application_id)
 
 
-async def apply(session: AsyncSession, orchestrator, user: CurrentUser, job_id: uuid.UUID, *, idempotency_key: str,
+async def apply(session: AsyncSession, workflows, user: CurrentUser, job_id: uuid.UUID, *, idempotency_key: str,
                 idempotency: IdempotencyStore, authorization: str, candidates: CandidateClient) -> dict:
     """The whole apply flow: idempotency around submit(). Returns the response body (cached or new)."""
     fingerprint = str(job_id)  # what the key was used for: the same key for another job is an error
@@ -180,7 +184,7 @@ async def apply(session: AsyncSession, orchestrator, user: CurrentUser, job_id: 
     if (cached := await idempotency.begin(user.user_id, idempotency_key, fingerprint)) is not None:
         return cached
     try:
-        body = await submit(session, orchestrator, user, job_id,
+        body = await submit(session, workflows, user, job_id,
                             application_id=application_id_for(user.user_id, idempotency_key),
                             authorization=authorization, candidates=candidates)
     except BaseException:

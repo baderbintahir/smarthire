@@ -7,10 +7,11 @@ from datetime import UTC, datetime, timedelta
 
 import pytest
 from smarthire_common import testing
+from smarthire_common.workflow_ids import workflow_id
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import create_async_engine
 
-from tests.conftest import MAX_ACTIVE
+from tests.conftest import MAX_ACTIVE, run_step
 
 STAGES = ["Screening", "Interview", "Offer"]
 
@@ -62,7 +63,7 @@ def apply(client, headers, job_id, key=None):
 
 
 def test_apply_creates_application_history_and_quota_through_the_workflow(client, candidate, recruiter, add_job,
-                                                                          database_url, orchestrator):
+                                                                          database_url, workflows):
     user_id, headers = candidate
     job_id = add_job(recruiter[0])
     r = apply(client, headers, job_id)
@@ -74,10 +75,15 @@ def test_apply_creates_application_history_and_quota_through_the_workflow(client
     [history] = db(database_url, "SELECT from_stage, to_stage FROM application_stage_history")
     assert (history["from_stage"], history["to_stage"]) == (None, "SUBMITTED")
     assert db(database_url, "SELECT active_count FROM application_quotas")[0]["active_count"] == 1
-    # Design v2.1: the orchestrator's ApplicationWorkflow made it (its commit step is our POST /internal/applications)
-    [(action, key, payload)] = orchestrator.actions
-    assert action == "apply" and key == {"job_id": job_id, "candidate_id": str(user_id)}
+    # Design v3.0: ApplicationWorkflow, started by name, made it (its commit step is our submit activity),
+    # and the same transaction wrote ApplicationSubmitted for Notification and Analytics
+    [(name, wid, payload)] = workflows.runs
+    assert name == "ApplicationWorkflow" and wid == workflow_id("application", job_id, user_id)
     assert payload["application"]["id"] == body["id"] and payload["application"]["candidate_name"] == "Jane Doe"
+    [event] = db(database_url, "SELECT event_type, payload->'payload' AS p FROM outbox")
+    assert event["event_type"] == "ApplicationSubmitted"
+    assert event["p"] == {"application_id": body["id"], "job_id": job_id, "candidate_id": str(user_id),
+                          "recruiter_id": str(recruiter[0]), "job_title": "Backend Engineer"}
 
 
 def test_same_idempotency_key_returns_the_same_response(client, candidate, add_job, candidates, database_url):
@@ -247,7 +253,7 @@ def test_detail_visibility(client, candidate, recruiter, tokens, add_job):
 
 
 def test_stage_change_writes_history_and_audit_through_the_workflow(client, candidate, recruiter, add_job, database_url,
-                                                                    orchestrator):
+                                                                    workflows):
     app = apply(client, candidate[1], add_job(recruiter[0])).json()
     r = client.patch(f"/applications/{app['id']}/stage", json={"to_stage": "Interview", "version": 1, "reason": "good CV"},
                      headers=recruiter[1])
@@ -255,8 +261,10 @@ def test_stage_change_writes_history_and_audit_through_the_workflow(client, cand
     assert (r.json()["status"], r.json()["current_stage"], r.json()["version"]) == ("IN_PROGRESS", "Interview", 2)
     [audit] = db(database_url, "SELECT action, before, after FROM audit_entries")
     assert (audit["action"], audit["before"], audit["after"]) == ("STAGE_CHANGED", {"stage": "SUBMITTED"}, {"stage": "Interview"})
-    action, key, _ = orchestrator.actions[-1]
-    assert action == "change-stage" and key == {"application_id": app["id"], "version": 1}
+    name, wid, _ = workflows.runs[-1]
+    assert name == "ApplicationActionWorkflow" and wid == workflow_id("stage", app["id"], 1)
+    event = db(database_url, "SELECT payload->'payload' AS p FROM outbox ORDER BY id")[-1]["p"]
+    assert (event["from_stage"], event["to_stage"], event["job_title"]) == ("SUBMITTED", "Interview", "Backend Engineer")
 
 
 def test_stage_change_rules(client, candidate, recruiter, tokens, add_job):
@@ -271,12 +279,15 @@ def test_stage_change_rules(client, candidate, recruiter, tokens, add_job):
     assert stale.status_code == 409 and stale.json()["error"]["code"] == "VERSION_CONFLICT"
 
 
-def test_decision_is_final_and_frees_quota(client, candidate, recruiter, add_job, database_url, orchestrator):
+def test_decision_is_final_and_frees_quota(client, candidate, recruiter, add_job, database_url, workflows):
     app = apply(client, candidate[1], add_job(recruiter[0])).json()
     r = client.post(f"/applications/{app['id']}/decision", json={"decision": "HIRED", "version": 1}, headers=recruiter[1])
     assert r.status_code == 200 and r.json()["status"] == "HIRED"
     assert db(database_url, "SELECT active_count FROM application_quotas")[0]["active_count"] == 0
-    assert orchestrator.actions[-1][0] == "decide" and orchestrator.inputs("decide")[0]["decision"] == "HIRED"
+    assert workflows.ids("ApplicationActionWorkflow") == [workflow_id("decision", app["id"])]
+    assert workflows.inputs("ApplicationActionWorkflow")[0]["decision"] == "HIRED"
+    events = db(database_url, "SELECT event_type, payload->'payload'->>'decision' AS d FROM outbox ORDER BY id")
+    assert [(e["event_type"], e["d"]) for e in events] == [("ApplicationSubmitted", None), ("ApplicationDecisionMade", "HIRED")]
     again = client.post(f"/applications/{app['id']}/decision", json={"decision": "REJECTED", "version": 2},
                         headers=recruiter[1])
     assert again.status_code == 409 and again.json()["error"]["code"] == "APPLICATION_NOT_ACTIVE"
@@ -323,22 +334,21 @@ def test_stage_summary_for_the_job_owner(client, recruiter, tokens, add_job):
     assert client.get(f"/jobs/{job_id}/applications/summary", headers=tokens.headers(role="RECRUITER")).status_code == 404
 
 
-def test_orchestrator_down_means_503_and_no_application(client, candidate, recruiter, add_job, orchestrator, database_url):
-    orchestrator.down = True
+def test_temporal_down_means_503_and_no_application(client, candidate, recruiter, add_job, workflows, database_url):
+    workflows.down = True
     r = apply(client, candidate[1], add_job(recruiter[0]))
     assert r.status_code == 503 and r.json()["error"]["code"] == "WORKFLOWS_UNAVAILABLE"
     assert db(database_url, "SELECT count(*) AS n FROM applications")[0]["n"] == 0
 
 
-def test_steps_are_safe_to_repeat(client, candidate, recruiter, add_job, service_tokens):
-    """Temporal may run a commit step again after a timeout: the same answer, no second change."""
+def test_steps_are_safe_to_repeat(client, candidate, recruiter, add_job, activities, database_url):
+    """Temporal may run a commit step again after a timeout: the same answer, no second change or event."""
     app = apply(client, candidate[1], add_job(recruiter[0])).json()
-    stage = {"to_stage": "Interview", "version": 1, "reason": None, "actor_id": str(recruiter[0])}
-    url = f"/internal/applications/{app['id']}"
-    first = client.post(f"{url}/stage", json=stage, headers=service_tokens.headers())
-    again = client.post(f"{url}/stage", json=stage, headers=service_tokens.headers())
-    assert first.status_code == again.status_code == 200 and first.json() == again.json()
-    assert first.json()["application"]["version"] == 2
+    stage = (app["id"], "Interview", 1, None, str(recruiter[0]))
+    first = run_step(client, activities.change_stage, *stage)
+    assert run_step(client, activities.change_stage, *stage) == first
+    assert first["application"]["version"] == 2
     for _ in range(2):
-        assert client.post(f"{url}/withdraw", headers=service_tokens.headers()).json()["application"]["status"] == "WITHDRAWN"
-    assert client.post(f"{url}/withdraw", headers={"Idempotency-Key": "k"}).status_code == 401
+        assert run_step(client, activities.withdraw, app["id"])["application"]["status"] == "WITHDRAWN"
+    events = [e["event_type"] for e in db(database_url, "SELECT event_type FROM outbox ORDER BY id")]
+    assert events == ["ApplicationSubmitted", "ApplicationStageChanged"]  # withdrawing writes no event

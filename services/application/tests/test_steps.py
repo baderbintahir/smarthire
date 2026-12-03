@@ -1,6 +1,6 @@
-"""Design v2.1: Application's workflow steps on Postgres. The workflows themselves (ApplicationWorkflow,
-ApplicationActionWorkflow) live in the orchestrator and are tested there; here: each step does its
-change once, however often Temporal runs it."""
+"""Design v3.0: Application's workflow steps (our activities) on Postgres. The workflows themselves
+(ApplicationWorkflow, ApplicationActionWorkflow) live in the orchestrator and are tested there; here: each
+step does its change, and writes its event, once, however often Temporal runs it."""
 
 import uuid
 
@@ -55,12 +55,17 @@ async def test_scored_application_moves_to_screening_once(database):
         "SELECT status, current_stage, score, score_status FROM applications")
     assert (status, stage, float(score), score_status) == ("SCREENING", "SCREENING", 70.0, "SCORED")
     assert len(await fetch("SELECT id FROM application_stage_history")) == 1
+    [(event_type, to_stage)] = await fetch("SELECT event_type, payload->'payload'->>'to_stage' FROM outbox")
+    assert (event_type, to_stage) == ("ApplicationStageChanged", "SCREENING")  # the candidate's email
 
 
 async def test_unscorable_application_is_pending_manual_but_still_screened(database):
     application_id = await submitted()
     assert await record(application_id, None) == {"advanced": True}
+    assert await record(application_id, None) == {"advanced": False}  # a retried step
     assert (await fetch("SELECT status, score_status FROM applications"))[0] == ("SCREENING", "PENDING_MANUAL")
+    events = await fetch("SELECT event_type, payload->'payload'->>'source' FROM outbox ORDER BY id")
+    assert events == [("ApplicationStageChanged", None), ("SystemFailure", "application_workflow")]  # reported once
 
 
 async def test_record_keeps_a_stage_the_recruiter_already_chose(database):

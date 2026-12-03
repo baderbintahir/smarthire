@@ -4,6 +4,7 @@ from smarthire_common.config import BaseServiceSettings
 class Settings(BaseServiceSettings):
     service_name: str = "application"
     port: int = 8005
+    activity_task_queue: str = "application-tq"  # design v3.0: where this service runs its activities
     database_url: str  # e.g. postgresql+asyncpg://<svc>_user:<pw>@postgres:5432/smarthire
     db_schema: str = "application"  # the service's own Postgres schema (used by Alembic)
     redis_url: str = "redis://localhost:6379/0"  # token denylist + idempotency keys

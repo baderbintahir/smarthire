@@ -45,7 +45,7 @@ async def apply(
     # 202 Accepted: the application exists, but scoring and screening happen afterwards (Phase 10)
     settings = request.app.state.settings
     result = await service.apply(
-        session, request.app.state.orchestrator, user, body.job_id,
+        session, request.app.state.workflows, user, body.job_id,
         idempotency_key=idempotency_key,
         idempotency=IdempotencyStore(get_redis(), ttl_seconds=settings.idempotency_ttl_seconds),
         authorization=request.headers["authorization"],  # forwarded to Candidate: it checks the same user
@@ -103,7 +103,7 @@ async def change_stage(
     session: AsyncSession = Depends(get_session),
 ):
     return application_out(*await service.change_stage(
-        session, request.app.state.orchestrator, user, application_id, to_stage=body.to_stage, version=body.version,
+        session, request.app.state.workflows, user, application_id, to_stage=body.to_stage, version=body.version,
         reason=body.reason))
 
 
@@ -113,7 +113,7 @@ async def decide(
     session: AsyncSession = Depends(get_session),
 ):
     return application_out(*await service.decide(
-        session, request.app.state.orchestrator, user, application_id, decision=body.decision, version=body.version,
+        session, request.app.state.workflows, user, application_id, decision=body.decision, version=body.version,
         reason=body.reason))
 
 
@@ -130,4 +130,4 @@ async def withdraw(
     application_id: uuid.UUID, request: Request, user: CurrentUser = Depends(candidate_only),
     session: AsyncSession = Depends(get_session),
 ):
-    return application_out(*await service.withdraw(session, request.app.state.orchestrator, user, application_id))
+    return application_out(*await service.withdraw(session, request.app.state.workflows, user, application_id))

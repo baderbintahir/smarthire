@@ -1,4 +1,4 @@
-"""Step 8.2 (design v2.1): job_replica kept current by the orchestrator's sync_job_replica and
+"""Step 8.2 (design v3.0): job_replica kept current by our sync_job_replica and
 close_job_applications steps, on Postgres. Late or repeated steps never roll it back."""
 
 import uuid

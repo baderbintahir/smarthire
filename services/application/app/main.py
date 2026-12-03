@@ -9,16 +9,17 @@ from smarthire_common.health import db_ping_check, health_router, register_readi
 from smarthire_common.logging import setup_logging
 from smarthire_common.metrics import setup_metrics
 from smarthire_common.middleware import RequestIdMiddleware
-from smarthire_common.orchestrator_client import OrchestratorClient
+from smarthire_common.outbox import start_outbox_relay
 from smarthire_common.redis import close_redis, init_redis, redis_ping_check
 from smarthire_common.retention import start_retention
-from smarthire_common.service_auth import close_service_auth, init_service_auth
 from smarthire_common.telemetry import flush_tracing, setup_tracing
+from smarthire_common.workflows import start_activity_worker, workflow_starter
 
 from app import maintenance
-from app.api import applications, internal
+from app.api import applications
 from app.config import Settings
 from app.repositories.candidate_api import CandidateClient, HttpCandidateClient
+from app.workflows.activities import ApplicationActivities
 
 
 def create_app(
@@ -26,11 +27,10 @@ def create_app(
     *,
     key_provider: KeyProvider | None = None,
     candidate_client: CandidateClient | None = None,
-    service_key_provider: KeyProvider | None = None,
-    orchestrator=None,
+    workflows=None,
 ) -> FastAPI:
-    """key_provider, service_key_provider and candidate_client let tests replace Identity's JWKS, the
-    orchestrator's JWKS and the Candidate API; tests pass a fake orchestrator too."""
+    """key_provider and candidate_client let tests replace Identity's JWKS and the Candidate API; tests pass
+    a fake workflow starter too."""
     settings = settings or Settings()
     setup_logging(settings.service_name, settings.log_level)
 
@@ -44,20 +44,19 @@ def create_app(
             audience=settings.jwt_audience,
         )
         app.state.candidates = candidate_client or HttpCandidateClient(settings.candidate_url)
-        # The orchestrator's workflow steps call /internal/* with its service token (design v2.1)
-        init_service_auth(service_key_provider or JWKSClient(settings.orchestrator_jwks_url))
-        app.state.orchestrator = orchestrator or OrchestratorClient(settings.orchestrator_url)
+        # Design v3.0: applies and recruiter actions start the orchestrator's workflows by name
+        app.state.workflows = workflow_starter(settings, workflows)
         register_readiness_check("database", db_ping_check)
         register_readiness_check("redis", redis_ping_check)
-        # Design v2.1: no consumer, no outbox, no Temporal worker: the orchestrator runs the application
-        # workflows and calls /internal/* for each step
         tasks = start_retention(maintenance.JOBS)  # E.14 clean-up, daily (Step 14.3b)
+        # The workflows' steps on our data run here (application-tq); their events leave via the outbox
+        tasks += start_activity_worker(settings, ApplicationActivities(settings).all())
+        if settings.kafka_enabled:
+            tasks.append(start_outbox_relay(settings))
         yield
         await stop_tasks(*tasks)
         await app.state.candidates.close()
-        await close_service_auth()
-        if orchestrator is None:
-            await app.state.orchestrator.aclose()
+        await app.state.workflows.aclose()
         await close_auth()
         await close_redis()
         await close_db()
@@ -71,5 +70,4 @@ def create_app(
     app.include_router(health_router)
     setup_metrics(app)  # GET /metrics + request count/latency
     app.include_router(applications.router)
-    app.include_router(internal.router)
     return app

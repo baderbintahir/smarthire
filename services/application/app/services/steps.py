@@ -1,6 +1,8 @@
-"""Application's workflow steps (design v2.1): called by the orchestrator's ApplicationWorkflow and
-ApplicationActionWorkflow through /internal/applications/*. Each is one transaction and safe to run twice
-(Temporal repeats a step after a timeout): "already done" answers like the first time.
+"""Application's workflow steps (design v3.0): our activities (app/workflows/activities.py) for the
+orchestrator's ApplicationWorkflow and ApplicationActionWorkflow. Each is one transaction and safe to run
+twice (Temporal repeats a step after a timeout): "already done" answers like the first time and writes no
+second event. Each change writes its event (ApplicationSubmitted, ApplicationStageChanged, ...) in the same
+transaction: Notification emails the candidate from it, Analytics counts it.
 
 The public endpoints (app/services/applications.py) check who may do what and answer the friendly
 errors first; these steps check the rules again inside their transaction, at the moment of the change."""
@@ -10,6 +12,8 @@ from datetime import UTC, datetime
 from decimal import Decimal
 
 from prometheus_client import Counter
+from smarthire_common.events import new_event
+from smarthire_common.outbox import add_outbox_event
 from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -34,6 +38,14 @@ def _answer(application: Application, job: JobReplica) -> dict:
     return {"application": application_out(application, job).model_dump(mode="json"),
             "context": {"job_title": job.title, "recruiter_id": str(job.recruiter_id),
                         "min_experience_years": job.eligibility_rules.get("min_experience_years")}}
+
+
+async def _event(session: AsyncSession, event_type: str, application: Application, job: JobReplica, **payload) -> None:
+    """Every application event names the application, its job and candidate, and the job's title (for emails).
+    Key = the application: its events stay in order on applications.lifecycle."""
+    payload = {"application_id": str(application.id), "job_id": str(application.job_id),
+               "candidate_id": str(application.candidate_id), "job_title": job.title, **payload}
+    await add_outbox_event(session, new_event(event_type, producer="application", payload=payload), key=str(application.id))
 
 
 async def _found(session: AsyncSession, application_id: uuid.UUID) -> tuple[Application, JobReplica]:
@@ -63,6 +75,7 @@ async def submit(session: AsyncSession, data: dict, *, max_active: int) -> dict:
         await repo.add_history(session, application_id, from_stage=None, to_stage=rules.FIRST_STAGE,
                                changed_by=candidate_id)
         await repo.change_quota(session, candidate_id, +1)
+        await _event(session, "ApplicationSubmitted", application, job, recruiter_id=str(job.recruiter_id))
         await session.commit()
     except IntegrityError as exc:
         # uq_applications_candidate_job: this candidate already applied. The database is the final guard
@@ -77,7 +90,7 @@ async def submit(session: AsyncSession, data: dict, *, max_active: int) -> dict:
 async def record_score_and_advance(session: AsyncSession, application_id: uuid.UUID, score: float | None) -> dict:
     """Save the score (or PENDING_MANUAL when scoring gave up) and move a still-SUBMITTED application to
     SCREENING. A recruiter already moved it: only the score. No longer active: nothing. A repeat finds it
-    SCREENING already and doesn't advance it twice."""
+    SCREENING already and doesn't advance it twice. Scoring gave up (score None): a SystemFailure, once."""
     stmt = (select(Application, JobReplica).join(JobReplica)
             .where(Application.id == application_id).with_for_update(of=Application))
     row = (await session.execute(stmt)).first()
@@ -87,6 +100,7 @@ async def record_score_and_advance(session: AsyncSession, application_id: uuid.U
     values = ({"score": Decimal(str(score)), "score_status": ScoreStatus.SCORED} if score is not None
               else {"score_status": ScoreStatus.PENDING_MANUAL})
     advance = application.status == ApplicationStatus.SUBMITTED
+    first_give_up = score is None and application.score_status != ScoreStatus.PENDING_MANUAL
     if advance:
         values.update(status=SCREENING, current_stage=SCREENING)
     from_stage = application.current_stage
@@ -94,6 +108,11 @@ async def record_score_and_advance(session: AsyncSession, application_id: uuid.U
     if advance:
         await repo.add_history(session, application.id, from_stage=from_stage, to_stage=SCREENING,
                                changed_by=SYSTEM_ACTOR, reason="scored" if score is not None else "score pending (manual)")
+        await _event(session, "ApplicationStageChanged", application, job, from_stage=from_stage, to_stage=SCREENING)
+    if first_give_up:  # operators see it in Analytics' failure counts; the application still moves on
+        failure = {"source": "application_workflow", "kind": "WORKFLOW_FAILED", "detail": f"application {application.id} not scored"}
+        await add_outbox_event(session, new_event("SystemFailure", producer="application", payload=failure),
+                               key=str(application.id))
     await session.commit()
     return {"advanced": advance}
 
@@ -119,6 +138,7 @@ async def change_stage(session: AsyncSession, application_id: uuid.UUID, *, to_s
                            reason=reason)
     await repo.audit(session, actor_id=actor_id, action="STAGE_CHANGED", entity_id=application_id,
                      before={"stage": from_stage}, after={"stage": to_stage})
+    await _event(session, "ApplicationStageChanged", application, job, from_stage=from_stage, to_stage=to_stage)
     await session.commit()
     return _answer(*await _found(session, application_id))
 
@@ -139,6 +159,7 @@ async def decide(session: AsyncSession, application_id: uuid.UUID, *, decision: 
     await repo.change_quota(session, candidate_id, -1)  # no longer open
     await repo.audit(session, actor_id=actor_id, action="DECISION_MADE", entity_id=application_id,
                      before=before, after={"status": decision})
+    await _event(session, "ApplicationDecisionMade", application, job, decision=decision)
     await session.commit()
     return _answer(*await _found(session, application_id))
 

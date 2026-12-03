@@ -7,3 +7,4 @@ from app.models.application import (  # noqa: F401
     JobReplica,
     StageHistory,
 )
+from app.models.messaging import OutboxEvent  # noqa: F401

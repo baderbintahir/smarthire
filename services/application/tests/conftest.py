@@ -14,7 +14,7 @@ from app.domain.applications import CandidateFacts
 
 SERVICE_DIR = Path(__file__).resolve().parents[1]
 TABLES = ["job_replica", "applications", "application_stage_history", "application_notes", "application_quotas",
-          "audit_entries"]
+          "audit_entries", "outbox"]
 MAX_ACTIVE = 3  # small, so quota tests stay short
 
 
@@ -86,40 +86,48 @@ def candidates():
     return FakeCandidates()
 
 
-@pytest.fixture(scope="session")
-def service_tokens():
-    return testing.ServiceTokenFactory()  # the orchestrator's tokens for /internal/*
+@pytest.fixture
+def settings(migrated, database_url, redis_url):
+    from app.config import Settings
 
-
-# The commit step of each action, exactly as the orchestrator's workflows call it (design v2.1)
-COMMITS = {
-    "apply": lambda i: ("POST", "/internal/applications", i["application"]),
-    "change-stage": lambda i: ("POST", f"/internal/applications/{i['application_id']}/stage",
-                               {k: i[k] for k in ("to_stage", "version", "reason", "actor_id")}),
-    "decide": lambda i: ("POST", f"/internal/applications/{i['application_id']}/decision",
-                         {k: i[k] for k in ("decision", "version", "reason", "actor_id")}),
-    "withdraw": lambda i: ("POST", f"/internal/applications/{i['application_id']}/withdraw", None),
-}
+    return Settings(database_url=database_url, redis_url=redis_url, max_active_applications=MAX_ACTIVE,
+                    temporal_enabled=False, kafka_enabled=False, _env_file=None)
 
 
 @pytest.fixture
-def orchestrator(service_tokens):
-    return testing.FakeOrchestrator(service_tokens, COMMITS)
+def activities(settings):
+    from app.workflows.activities import ApplicationActivities
+
+    return ApplicationActivities(settings)
 
 
 @pytest.fixture
-def client(migrated, database_url, redis_url, tokens, candidates, service_tokens, orchestrator):
+def workflows(activities):
+    """Each workflow's commit = our own activity, exactly as the orchestrator calls it (design v3.0)."""
+    def action(i: dict):
+        if "to_stage" in i:
+            return activities.change_stage(i["application_id"], i["to_stage"], i["version"], i["reason"], i["actor_id"])
+        if "decision" in i:
+            return activities.decide(i["application_id"], i["decision"], i["version"], i["reason"], i["actor_id"])
+        return activities.withdraw(i["application_id"])
+
+    return testing.FakeWorkflows({"ApplicationWorkflow": lambda i: activities.submit(i["application"]),
+                                  "ApplicationActionWorkflow": action})
+
+
+def run_step(client, activity, *args):
+    """Run one of our activities in the app's event loop (where its DB engine lives), as a worker would."""
+    return client.portal.call(activity, *args)
+
+
+@pytest.fixture
+def client(settings, database_url, redis_url, tokens, candidates, workflows):
     from fastapi.testclient import TestClient
 
-    from app.config import Settings
     from app.main import create_app
 
     testing.run(testing.truncate(database_url, TABLES))
     testing.run(testing.flush_redis(redis_url))
-    settings = Settings(database_url=database_url, redis_url=redis_url, max_active_applications=MAX_ACTIVE,
-                        _env_file=None)
-    app = create_app(settings, key_provider=tokens.key_provider, candidate_client=candidates,
-                     service_key_provider=service_tokens.key_provider, orchestrator=orchestrator)
-    orchestrator.bind(app)
+    app = create_app(settings, key_provider=tokens.key_provider, candidate_client=candidates, workflows=workflows)
     with TestClient(app) as c:
         yield c
