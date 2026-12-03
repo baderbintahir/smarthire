@@ -40,13 +40,16 @@ analytics, semantic_index, ai_assistant, bff_web, orchestrator (design v2.1). Ga
 ## Architecture rules (never break these)
 1. Database per service: a service never reads another service's tables.
 2. Cross-service data comes only from that service's API or its events.
-3. A change other services must react to is the FIRST STEP (commit) of an orchestrator workflow: the
-   service calls `OrchestratorClient.run_action` and the orchestrator calls back its `/internal/*` endpoint.
-   Changes nobody reacts to are plain writes. Never call another service's write endpoint from a handler.
-4. Every workflow step (internal endpoint) is idempotent: ids made by the caller, conditional updates,
+3. A change other services must react to is the FIRST STEP (commit) of a workflow: the service starts the
+   workflow BY NAME with its own Temporal client (Update-with-Start, `commit` update; design v3.0) and the
+   commit is an activity in that same service. Facts others only need to KNOW (analytics, notifications) are
+   events: written to the outbox in the activity's transaction, published to Kafka. Changes nobody reacts
+   to are plain writes. Never call another service's write endpoint from a handler.
+4. Every workflow step (activity) and event handler is idempotent: ids made by the caller, conditional updates,
    unique keys; it answers the same when run twice. Business "no" = 4xx (not retried), anything else 5xx.
-5. Only the orchestrator talks to Temporal (design v2.1). Follow-ups are workflow steps; fire-and-forget
-   work (email) is a child workflow. No Kafka, no Celery.
+5. Only the orchestrator DEFINES workflows (design v3.0); services start them by type name and run their
+   own activities on `<service>-tq`. Follow-ups are activities; analytics and notifications come from Kafka
+   events. Workflow ids are uuid5 of the natural key. No Celery.
 6. Routers handle HTTP only; business rules live in app/domain; DB access in
    app/repositories.
 7. JWT (RS256) is verified at the gateway AND in each service. Services check
@@ -105,7 +108,9 @@ Update this as steps finish. Mark `[x]` only when "Done when" is verified.
 - [x] Phase 16 AI assistant (part-b): [x] 16.1 Claude client + breaker · [x] 16.2 tools · [x] 16.3 recruiter graph · [x] 16.4 candidate graph · [x] 16.5 SSE endpoints + conversations · [x] 16.6 ranking jobs · [x] 16.7 metrics/tracing (ai_assistant 19, orchestrator 36)
 - [x] Phase 17 Testing, docs, polish (part-b): [x] 17.1 contract tests (35) · [x] 17.2 e2e journey (1) · [x] 17.3 README · [x] 17.4 rule review; tag v1.0 pending the user's go (and 14.6)
 
-**Next step:** all phases are built and merged into `main` (2026-11-30; `part-b` = main, stash dropped). Open: the user adds `ANTHROPIC_API_KEY` (and optionally `LLM_MODEL`) to `.env` + `.env.example` (Claude can't edit `.env*`), then a live check with a real model (`make test-e2e` takes the streamed-answer branch), then tag v1.0. v0.1-core still needs the 14.6 screenshots.
+- [ ] Phase 18 Review 2 (design v3.0, branch `feedback-1`): [x] F1 docs · [ ] F2 Temporal by name + activities · [ ] F3 Kafka back · [ ] F4 analytics on Kafka + TimescaleDB · [ ] F5 notification on Kafka + in-app · [ ] F6 tests/docs/Postman
+
+**Next step:** Phase 18 F2 on `feedback-1`. Before that, Phases 0-17 were built and merged into `main` (2026-11-30; `part-b` = main, stash dropped). Open: the user adds `ANTHROPIC_API_KEY` (and optionally `LLM_MODEL`) to `.env` + `.env.example` (Claude can't edit `.env*`), then a live check with a real model (`make test-e2e` takes the streamed-answer branch), then tag v1.0. v0.1-core still needs the 14.6 screenshots.
 
 ## Decisions & notes
 (Append facts future sessions need that aren't obvious from the code, e.g.
@@ -884,3 +889,10 @@ chosen library variants, deviations from the plan, ports changed, known TODOs.)
   password: this dev DB has none (creating an admin is the user's step, blocked for Claude). architecture.html has a
   "Part B: search & AI" sidebar group (#partb, #partb-semantic, #partb-assistant, #partb-flows, #partb-api,
   #partb-run) with diagrams partb_overview and partb_graph.
+- REVIEW 2 / DESIGN v3.0 (2026-12-03, branch `feedback-1`, plan Phase 18): reviewer asked for real activities,
+  starting workflows by name with a Temporal client, Kafka for analytics and email, in-app notifications,
+  computed metrics, UUID workflow ids, TimescaleDB, metrics per the assignment. User's choices: keep ONE
+  orchestrator service holding all workflow definitions but services start them by name (no POST /actions);
+  Kafka + Schema Registry for events (no Celery/RabbitMQ); in-app = stored list + SSE via Redis pub/sub;
+  workflow ids = uuid5 of the natural key. Assignment docs: ~/Downloads/SmartHire/*.docx (tech stack lists
+  Kafka + Schema Registry and Celery + RabbitMQ). Kafka-era code to restore is in git before 7eeeba4.

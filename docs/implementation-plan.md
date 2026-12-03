@@ -1130,6 +1130,50 @@ Ask Claude to review the whole repository against `CLAUDE.md`'s architecture rul
 
 ---
 
+# Phase 18 — Review 2 changes (design v3.0)
+
+**Goal:** answer the second review (2026-12-01) and bring the stack back in line with the assignment's tech list (Kafka + Schema Registry). Branch `feedback-1`. The doc's "Design changes", Review 2, has the reasoning.
+
+| Feedback | Answer in v3.0 |
+| --- | --- |
+| Use activities in Temporal workflows | Every step is a real, named activity (`mark_ready`, `score_application`, ...) run by a Temporal worker inside the service that owns the data, on that service's task queue. The one generic `call_service` activity and the `/internal/*` step endpoints go. |
+| Start workflows with a Temporal client by name, not an API | Services start workflows themselves: `execute_update_with_start_workflow("commit", ..., WithStartWorkflowOperation("ApplicationWorkflow", ...))`, the workflow type as a string. `POST /actions/{action}` and `OrchestratorClient` go. The orchestrator stays: it holds every workflow definition and runs them on `orchestrator-tq`. |
+| Where is the email body | Templates move from a migration's data to files (`services/notification/app/templates/<CODE>.txt`, subject on the first line), loaded at start; `GET /notifications/templates` (ADMIN) shows them. |
+| Only emails, no notifications to the client | In-app notifications: `in_app_notifications` table, `GET /notifications`, unread count, mark read, and `GET /notifications/stream` (SSE, pushed through Redis pub/sub so it works with replicas). |
+| Kafka for analytics, not internal endpoints | Facts become domain events: the activity that makes a change writes its event to its service's outbox in the same transaction; the relay publishes to Kafka (schemas in Schema Registry); Analytics consumes. `POST /internal/facts` and `AssistantUsageWorkflow` go. |
+| Why store counts instead of computing them | Analytics keeps only the facts (Kafka events) and computes every metric from them per request (cached 10 s). TimescaleDB makes that cheap: `facts` is a hypertable, the per-day series are continuous aggregates. The hand-kept counter tables are dropped, and "rebuild" is just re-reading Kafka into `facts`. |
+| UUID instead of the workflow id | Workflow ids are `uuid5(SMARTHIRE_NAMESPACE, "<kind>:<natural key>")`: UUIDs, but the same key still gives the same id, so Temporal still blocks duplicates. |
+| TimescaleDB, metrics from the assignment | Postgres image `timescale/timescaledb` (same major version); the extension only in the `smarthire` database. Metrics API gains AI assistant usage (Part B) and counts failures from scoring, notifications (email FAILED) and indexing (resume parsed but not indexed). |
+| Kafka for email notifications | Notification consumes the same events (no `SendEmailWorkflow`): event -> template + recipient -> in-app row + email row (one transaction, idempotent by event id) -> a background sender with retries, backoff and the circuit breaker. |
+
+Kept from v2.1: workflow-first writes (Update-with-Start + `commit` update, 503 `WORKFLOWS_UNAVAILABLE` / `STILL_PROCESSING`), the orchestrator as the only home of workflow code, idempotent steps, business "no" = non-retryable error with status and code. Internal READ endpoints (contact, resume text, scores, similarity, structured job) stay as HTTP.
+
+### Step F1 — Docs
+This phase, the doc's Review 2 entry, CLAUDE.md rules 3 and 5.
+**Done when:** the three agree.
+
+### Step F2 — Temporal by name, activities in services
+Chassis `workflows.py`: `workflow_id(kind, *key)` (uuid5), `WorkflowStarter.run(workflow, id, input, ...)` (the commit-first start + answer logic moved from the orchestrator's `POST /actions`, including finished-workflow answers and `same_request`), `@step("name")` (activity wrapper: a 4xx `AppError` -> non-retryable `ApplicationError` type `BusinessError` with status/code/message/details; anything else retried), the payload codec (moved from the orchestrator; key mounted from `secrets/orchestrator/payload.key` into every Temporal service). Each service: `app/workflows/activities.py` (the former step endpoints' bodies), an activity worker on `<service>-tq` started in the lifespan. Orchestrator: workflows call `step(name, queue, *args)`; no HTTP API, no service tokens.
+**Done when:** every unit suite passes; contract test = every activity a workflow names is registered on that task queue; live: register, publish, upload, apply, decide all work and Temporal UI shows named activities.
+
+### Step F3 — Kafka back
+Kafka, Schema Registry, Kafka UI, `kafka-init`, `schema-init` (restored from before `7eeeba4`, versions bumped only if needed). Chassis `events`, `outbox`, `kafka`, `mongo_outbox`, `event_catalog`, schemas restored; outbox + processed_events migrations where a service publishes or consumes. Events (key = aggregate id): UserRegistered, RoleGranted, RoleRevoked (identity.users); JobReady, JobPublishFailed, JobClosed (jobs.lifecycle); ApplicationSubmitted, ApplicationStageChanged, ApplicationDecisionMade, ApplicationWithdrawn (applications.lifecycle); CandidateScored (scoring.results, Mongo outbox); SystemFailure (system.failures); AssistantQueryCompleted (assistant.usage, Mongo outbox). Each written by the activity that makes the change, in its transaction.
+**Done when:** every event appears on its topic once per change (retried activity = no duplicate); Kafka stopped -> backlog, drained after restart.
+
+### Step F4 — Analytics on Kafka + TimescaleDB
+Postgres image -> `timescale/timescaledb:<2.x>-pg16`, `shared_preload_libraries=timescaledb`, extension created by a one-shot `postgres-extensions` container (superuser, idempotent, runs every `up`). Analytics: consumer (group `analytics`) -> `processed_events` + `facts` in one transaction; `facts` hypertable on `occurred_at`; continuous aggregates `applications_daily`, `failures_daily`, `ai_usage_daily` (real-time); every other metric is a query over `facts`; projection tables dropped; `/internal/facts` removed; `rebuild` = reset the group's offsets and re-read. Metrics API adds `ai_assistant_usage` and new failure sources.
+**Done when:** the metrics follow the actions in the e2e; deleting `facts` + rebuild gives identical numbers.
+
+### Step F5 — Notification on Kafka, in-app notifications
+Consumer (group `notification`) on jobs.lifecycle + applications.lifecycle: routing (event -> template, recipient, variables), Identity contact lookup (internal read), `in_app_notifications` + `notification_log` rows in one transaction (keys `<event_id>:<template>`), then Redis `PUBLISH notifications:{user_id}`. Background sender: QUEUED rows due now, `FOR UPDATE SKIP LOCKED`, breaker, backoff 5 s doubling to 5 min, 6 attempts -> FAILED + SystemFailure event. Templates from files. Public API (gateway `/api/notifications/*`, authenticated, SSE timeout 300 s).
+**Done when:** apply -> email in Mailpit AND an unread in-app notification pushed on an open stream; Mailpit stopped -> retries -> SENT; replaying an event creates nothing new.
+
+### Step F6 — Tests, docs, Postman
+Unit, contract, workflows, gateway and e2e suites; Postman folder for notifications; architecture.html sections rewritten to v3.0 (tags planned -> implemented); README, CLAUDE.md, Appendices A, B, E.
+**Done when:** everything is green and the docs match the code.
+
+---
+
 # Final mastery checklist
 
 You understand your system when you can do each of these **yourself**, then confirm with Claude:
