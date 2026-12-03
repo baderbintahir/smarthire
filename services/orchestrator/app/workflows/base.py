@@ -1,7 +1,8 @@
-"""What every workflow shares (design v2.0 "Workflow-first writes", v2.1 orchestrator).
+"""What every workflow shares (design v2.0 "Workflow-first writes", v3.0 activities by name).
 
 A commit-first workflow:
-    - is started by POST /actions/{action} with Update-with-Start; the update is always `commit`
+    - is started BY NAME by the service that owns the change (smarthire_common.workflows.WorkflowStarter),
+      with Update-with-Start; the update is always `commit`
     - its `commit` update runs the commit step ONCE and keeps the answer; later callers attaching to
       the same workflow (double click, client retry) get that stored answer
     - its run() waits for the commit; a rejected commit (business error) ends the workflow with no effect
@@ -17,8 +18,15 @@ from temporalio import workflow
 from temporalio.common import RetryPolicy
 from temporalio.exceptions import ActivityError, ApplicationError
 
-with workflow.unsafe.imports_passed_through():  # plain data + constants; httpx stays out of the sandbox
-    from app.steps import BUSINESS_ERROR, ServiceCall
+BUSINESS_ERROR = "BusinessError"  # = smarthire_common.activities.BUSINESS_ERROR (a test keeps them equal)
+
+# Each service runs its activities on its own task queue (design v3.0); the workflow names the queue
+IDENTITY, CANDIDATE, RESUME_PARSER, JOB, ENRICHMENT = "identity-tq", "candidate-tq", "resume-tq", "job-tq", "enrichment-tq"
+APPLICATION, SCORING, SEMANTIC, ASSISTANT = "application-tq", "scoring-tq", "semantic-tq", "assistant-tq"
+
+# Design v3.0: workflows record no facts and send no email. The activity that makes a change writes its
+# event (JobReady, ApplicationSubmitted, ...) to its service's outbox in the same transaction; Analytics
+# and Notification consume those events from Kafka.
 
 # The commit retries until it works: if the owning service is down the caller got 503 STILL_PROCESSING,
 # and the change is made as soon as the service is back (never "half")
@@ -28,24 +36,14 @@ COMMIT_DEADLINE = timedelta(minutes=5)  # no commit by then: the request was los
 FOLLOW_UP_RETRY = RetryPolicy(initial_interval=timedelta(seconds=2), maximum_interval=timedelta(seconds=60))
 
 
-async def call(step: str, service: str, method: str, path: str, body: dict | None = None, *,
-               retry: RetryPolicy = FOLLOW_UP_RETRY, timeout_seconds: float = 30.0,
+async def step(name: str, queue: str, *args, retry: RetryPolicy = FOLLOW_UP_RETRY, timeout_seconds: float = 30.0,
                give_up_after: timedelta | None = None) -> dict:
-    """One workflow step = one internal endpoint call. `step` names it in Temporal UI's history."""
+    """One workflow step = one NAMED activity, run by the worker of the service that owns the data (its
+    task queue). Only the name travels: the orchestrator never imports a service's code."""
     return await workflow.execute_activity(
-        "call_service", ServiceCall(service, method, path, body, timeout_seconds),
-        start_to_close_timeout=timedelta(seconds=timeout_seconds + 5),
-        schedule_to_close_timeout=give_up_after, retry_policy=retry, summary=step, result_type=dict,
+        name, args=list(args), task_queue=queue, start_to_close_timeout=timedelta(seconds=timeout_seconds),
+        schedule_to_close_timeout=give_up_after, retry_policy=retry, result_type=dict,
     )
-
-
-async def record_fact(kind: str, data: dict) -> None:
-    """Hand Analytics a fact (design v2.0). The fact id is this workflow RUN + the kind, so a retried step
-    is stored once, and a later run of the same workflow id (e.g. the same role granted again) counts again."""
-    info = workflow.info()
-    await call(f"record_fact {kind}", "analytics", "POST", "/internal/facts",
-               {"fact_id": f"{info.workflow_id}:{info.run_id}:{kind}", "kind": kind,
-                "occurred_at": workflow.now().isoformat(), "data": data})
 
 
 def rejected(status: int, code: str, message: str, details=None) -> ApplicationError:
@@ -92,7 +90,7 @@ class CommitFirst:
 
     async def is_commit_accepted(self) -> bool:
         """In run(): True once committed, False if the commit was rejected. If no commit arrives at all
-        (the request was lost, e.g. the orchestrator restarted mid-request), the workflow FAILS after
+        (the request was lost, e.g. Temporal restarted mid-request), the workflow FAILS after
         COMMIT_DEADLINE: a failed workflow's id may be used again, so the caller's retry starts afresh."""
         try:
             await workflow.wait_condition(lambda: self.committed is not None or self.rejected is not None,

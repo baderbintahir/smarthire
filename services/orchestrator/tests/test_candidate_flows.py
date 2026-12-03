@@ -1,26 +1,15 @@
-"""Step T7: ResumeProcessingWorkflow through POST /actions (fake Candidate and candidate-parser)."""
+"""ResumeProcessingWorkflow (design v3.0) with fake Candidate, candidate-parser and semantic index activities."""
 
-import json
-import os
 import uuid
 
-import httpx
 import pytest
 import pytest_asyncio
-from cryptography.hazmat.primitives.asymmetric import rsa
-from temporalio.testing import WorkflowEnvironment
-from temporalio.worker import Worker
+from smarthire_common.errors import AppError
+from smarthire_common.workflow_ids import workflow_id
 
-from smarthire_common.service_auth import ServiceTokenSigner
-
-from app.codec import encrypted_converter
-from app.config import Settings
-from app.main import create_app
-from app.steps import ServiceSteps
-from app.workflows import WORKFLOWS
+from tests.harness import fake, no, running
 
 pytestmark = pytest.mark.asyncio(loop_scope="module")
-TASK_QUEUE = "candidate-flows-tq"
 
 
 class FakeCandidate:
@@ -28,76 +17,93 @@ class FakeCandidate:
         self.resumes: dict[str, dict] = {}
         self.unreadable: set[str] = set()
         self.profiles: set[str] = set()
-        self.indexed: list[str] = []  # Phase 15: resumes sent to the semantic index
+        self.indexed: list[str] = []
+        self.index_broken: set[str] = set()
+        self.failures: list[tuple[str, str]] = []  # (resume id, source)
 
-    async def handler(self, request: httpx.Request) -> httpx.Response:
-        path = request.url.path
-        if request.url.host == "candidate" and path == "/internal/resumes":
-            body = json.loads(request.content)
-            if body["candidate_id"] not in self.profiles:
-                return httpx.Response(404, json={"error": {"code": "CANDIDATE_NOT_FOUND", "message": "no profile"}})
-            self.resumes.setdefault(body["id"], {**body, "status": "UPLOADED"})
-            return httpx.Response(200, json=self.resumes[body["id"]])
-        if request.url.host == "candidate-parser" and path.endswith("/parse"):
-            resume = self.resumes[path.split("/")[3]]
-            if resume["id"] in self.unreadable:
-                resume["status"] = "FAILED"
-                return httpx.Response(422, json={"error": {"code": "RESUME_UNREADABLE", "message": "unreadable"}})
-            resume["status"] = "PARSED"
-            return httpx.Response(200, json={"status": "PARSED"})
-        if request.url.host == "semantic" and path.startswith("/internal/resume-vectors/"):
-            self.indexed.append(path.split("/")[3])
-            return httpx.Response(200, json={"chunks": 1})
-        return httpx.Response(404)
+    @fake("register_resume")
+    async def register_resume(self, resume: dict) -> dict:
+        if resume["candidate_id"] not in self.profiles:
+            raise no(404, "CANDIDATE_NOT_FOUND")
+        return self.resumes.setdefault(resume["id"], {**resume, "status": "UPLOADED"})
+
+    @fake("parse_resume")
+    async def parse_resume(self, resume_id: str) -> dict:
+        resume = self.resumes[resume_id]
+        if resume_id in self.unreadable:
+            resume["status"] = "FAILED"
+            raise no(422, "RESUME_UNREADABLE")
+        resume["status"] = "PARSED"
+        return {"status": "PARSED"}
+
+    @fake("index_resume")
+    async def index_resume(self, resume_id: str) -> dict:
+        if resume_id in self.index_broken:
+            raise no(422, "BROKEN")  # stands in for "gave up after an hour": the step fails for good
+        self.indexed.append(resume_id)
+        return {"chunks": 1}
+
+    @fake("record_resume_failure")
+    async def record_resume_failure(self, resume_id: str, source: str) -> dict:
+        self.failures.append((resume_id, source))
+        return {}
 
 
 @pytest_asyncio.fixture(scope="module", loop_scope="module")
 async def setup():
-    env = await WorkflowEnvironment.start_local(data_converter=encrypted_converter(os.urandom(32)))
-    fake = FakeCandidate()
-    signer = ServiceTokenSigner(rsa.generate_private_key(public_exponent=65537, key_size=2048))
-    steps = ServiceSteps({"candidate": "http://candidate", "candidate_parser": "http://candidate-parser",
-                          "semantic": "http://semantic"}, signer,
-                         httpx.AsyncClient(transport=httpx.MockTransport(fake.handler)))
-    settings = Settings(service_name="orchestrator", task_queue=TASK_QUEUE, temporal_enabled=False)
-    async with Worker(env.client, task_queue=TASK_QUEUE, workflows=WORKFLOWS, activities=[steps.call_service]):
-        app = create_app(settings, signer=signer, temporal_client=env.client)
-        async with app.router.lifespan_context(app), httpx.AsyncClient(
-                transport=httpx.ASGITransport(app=app), base_url="http://orchestrator") as client:
-            yield client, fake, env.client
-    await env.shutdown()
+    f = FakeCandidate()
+    async with running({"candidate-tq": [f.register_resume, f.record_resume_failure], "resume-tq": [f.parse_resume],
+                        "semantic-tq": [f.index_resume]}) as (starter, temporal):
+        yield starter, f, temporal
 
 
-def upload(fake, *, profile=True) -> dict:
+def new_resume(f, *, profile=True) -> tuple[str, dict]:
     candidate_id, resume_id = str(uuid.uuid4()), str(uuid.uuid4())
     if profile:
-        fake.profiles.add(candidate_id)
+        f.profiles.add(candidate_id)
     resume = {"id": resume_id, "candidate_id": candidate_id, "object_key": f"{candidate_id}/{resume_id}",
               "file_name": "cv.pdf", "content_type": "application/pdf", "size_bytes": 1234}
-    return {"key": {"resume_id": resume_id}, "input": {"resume": resume}}
+    return resume_id, {"resume": resume}
 
 
-async def test_upload_is_registered_then_parsed(setup):
-    client, fake, temporal = setup
-    body = upload(fake)
-    r = await client.post("/actions/upload-resume", json=body)
-    assert r.status_code == 200 and r.json()["result"]["status"] == "UPLOADED"  # the caller's 202 body
-    resume_id = body["key"]["resume_id"]
-    assert await temporal.get_workflow_handle(f"resume-{resume_id}").result() == "PARSED"
-    assert fake.resumes[resume_id]["status"] == "PARSED" and fake.indexed == [resume_id]  # then made searchable
+async def upload(starter, resume_id: str, body: dict) -> dict:
+    return await starter.run("ResumeProcessingWorkflow", id=workflow_id("resume", resume_id), input=body)
+
+
+async def result(temporal, resume_id: str) -> str:
+    return await temporal.get_workflow_handle(workflow_id("resume", resume_id)).result()
+
+
+async def test_upload_is_registered_parsed_and_indexed(setup):
+    starter, f, temporal = setup
+    resume_id, body = new_resume(f)
+    assert (await upload(starter, resume_id, body))["status"] == "UPLOADED"  # the caller's 202 body
+    assert await result(temporal, resume_id) == "PARSED"
+    assert f.resumes[resume_id]["status"] == "PARSED" and resume_id in f.indexed
 
 
 async def test_unreadable_file_ends_without_retries(setup):
-    client, fake, temporal = setup
-    body = upload(fake)
-    fake.unreadable.add(body["key"]["resume_id"])
-    assert (await client.post("/actions/upload-resume", json=body)).status_code == 200
-    assert await temporal.get_workflow_handle(f"resume-{body['key']['resume_id']}").result() == "UNREADABLE"
+    starter, f, temporal = setup
+    resume_id, body = new_resume(f)
+    f.unreadable.add(resume_id)
+    await upload(starter, resume_id, body)
+    assert await result(temporal, resume_id) == "UNREADABLE"
+    assert not [r for r, _ in f.failures if r == resume_id]  # a bad file is the candidate's problem, not a failure
+
+
+async def test_indexing_given_up_is_reported_as_a_failure(setup):
+    starter, f, temporal = setup
+    resume_id, body = new_resume(f)
+    f.index_broken.add(resume_id)
+    await upload(starter, resume_id, body)
+    assert await result(temporal, resume_id) == "PARSED_NOT_INDEXED"
+    assert (resume_id, "semantic_index") in f.failures  # counted in Analytics' failures
 
 
 async def test_no_profile_is_404_and_nothing_is_parsed(setup):
-    client, fake, temporal = setup
-    body = upload(fake, profile=False)
-    r = await client.post("/actions/upload-resume", json=body)
-    assert r.status_code == 404 and r.json()["error"]["code"] == "CANDIDATE_NOT_FOUND"
-    assert await temporal.get_workflow_handle(f"resume-{body['key']['resume_id']}").result() == "REJECTED"
+    starter, f, temporal = setup
+    resume_id, body = new_resume(f, profile=False)
+    with pytest.raises(AppError) as caught:
+        await upload(starter, resume_id, body)
+    assert (caught.value.http_status, caught.value.code) == (404, "CANDIDATE_NOT_FOUND")
+    assert await result(temporal, resume_id) == "REJECTED"

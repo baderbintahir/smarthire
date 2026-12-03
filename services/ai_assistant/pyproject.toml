@@ -3,7 +3,7 @@ name = "smarthire-ai-assistant"
 version = "0.1.0"
 requires-python = ">=3.12"
 dependencies = [
-    "smarthire-common[mongo]",
+    "smarthire-common[mongo,temporal]",
     "uvicorn[standard]>=0.30",
     "anthropic>=1.0",  # Claude through the official SDK (Phase 16)
     "langgraph>=0.6",  # the agents' graphs: classify -> gather context -> generate

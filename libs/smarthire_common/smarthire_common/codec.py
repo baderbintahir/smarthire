@@ -1,8 +1,9 @@
 """Payload encryption (design v2.0 "Encrypted workflow payloads"; proven in the Step T1 spike).
 
 Temporal stores every workflow input, step argument and result in its history (its database, its UI).
-This codec runs in the orchestrator only, on the way out and on the way back, so Temporal itself only
-ever sees ciphertext: emails, names and resume facts stay unreadable there.
+This codec runs in every Temporal client and worker (design v3.0: the orchestrator AND each service that
+starts workflows or runs activities), on the way out and on the way back, so Temporal itself only ever
+sees ciphertext: emails, names and resume facts stay unreadable there. All of them read the same key file.
 
 NOT imported by workflow modules: workflow code runs in a sandbox that re-imports its modules, and
 cryptography's compiled extension can't be loaded twice (found in the spike)."""
@@ -52,3 +53,8 @@ def load_payload_key(path: str | Path) -> bytes:
 
 def encrypted_converter(key: bytes) -> DataConverter:
     return dataclasses.replace(default_converter(), payload_codec=EncryptionCodec(key))
+
+
+def converter_from(settings) -> DataConverter:
+    """The converter for this process, from the key file in `temporal_payload_key_path`."""
+    return encrypted_converter(load_payload_key(settings.temporal_payload_key_path))

@@ -3,7 +3,7 @@ name = "smarthire-semantic-index"
 version = "0.1.0"
 requires-python = ">=3.12"
 dependencies = [
-    "smarthire-common",
+    "smarthire-common[temporal]",
     "uvicorn[standard]>=0.30",
     "qdrant-client>=1.15",  # Qdrant's official client (async API over REST)
     "fastembed>=0.7",  # all-MiniLM-L6-v2 on ONNX Runtime (Step 15.2): no PyTorch

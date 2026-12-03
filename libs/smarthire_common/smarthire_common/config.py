@@ -18,14 +18,23 @@ class BaseServiceSettings(BaseSettings):
     jwt_issuer: str = "smarthire-identity"
     jwt_audience: str = "smarthire"
 
-    # --- Orchestrator (design v2.1): services start actions there; it calls their internal endpoints ---
-    orchestrator_url: str = "http://orchestrator:8012"
-    orchestrator_jwks_url: str = "http://orchestrator:8012/.well-known/jwks.json"  # keys of its service tokens
+    # --- Events (Phase 7, back in design v3.0); only used by services that publish or consume ---
+    kafka_bootstrap_servers: str = "kafka:19092"  # inside Compose; localhost:9092 from the host
+    schema_registry_url: str = "http://schema-registry:8081"
+    # Start the outbox relay / consumers with the app. Tests turn this off (no Kafka there)
+    kafka_enabled: bool = True
 
-    # --- Workflows (Phase 9); design v2.1: only the orchestrator talks to Temporal ---
+    # --- Workflows (design v3.0): the orchestrator DEFINES every workflow; services start them by name
+    # (smarthire_common.workflows) and run their own activities on `<service>-tq` (smarthire_common.activities)
     temporal_address: str = "temporal:7233"
     temporal_namespace: str = "default"
-    temporal_enabled: bool = True  # start the Temporal worker with the app; tests turn it off
+    temporal_enabled: bool = True  # connect + start the activity worker with the app; tests turn it off
+    workflow_task_queue: str = "orchestrator-tq"  # where the orchestrator's workflow worker listens
+    activity_task_queue: str = ""  # this service's own queue for its activities, e.g. "job-tq"
+    temporal_payload_key_path: str = "/run/secrets/temporal/payload.key"  # AES-256 key (codec.py), `make keys`
+    # Update-with-Start waits this long for the commit, then answers 503 STILL_PROCESSING; stays under the
+    # gateway's 10 s read timeout (else the client sees a 504 although the work committed; Step T11)
+    commit_wait_seconds: float = 7.0
     temporal_metrics_bind: str = "0.0.0.0:9464"  # the SDK's Prometheus metrics (Phase 13; scraped inside Compose)
     # Backpressure (Step 14.3): at most this many activities run at once in this worker; more wait in
     # Temporal's queue (visible as schedule-to-start latency) instead of overloading the DB or other services

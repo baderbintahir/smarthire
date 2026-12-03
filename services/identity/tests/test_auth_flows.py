@@ -5,6 +5,7 @@ import time
 import uuid
 
 import jwt
+import pytest
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
 
@@ -45,6 +46,17 @@ def fetch_one(database_url: str, sql: str):
     return run(go())
 
 
+def fetch_all(database_url: str, sql: str) -> list:
+    async def go():
+        engine = create_async_engine(database_url)
+        async with engine.connect() as conn:
+            rows = (await conn.execute(text(sql))).all()
+        await engine.dispose()
+        return rows
+
+    return run(go())
+
+
 # ---------- Step 2.4: register ----------
 
 
@@ -65,51 +77,60 @@ def test_register_recruiter_with_company(client):
     assert (r.json()["full_name"], r.json()["current_company"], r.json()["roles"]) == ("Rita", "[Company A]", ["RECRUITER"])
 
 
-def test_register_with_two_roles(client, orchestrator):
+def test_register_with_two_roles(client, workflows):
     r = register(client, "both@example.com", roles=["RECRUITER", "CANDIDATE"])
     assert r.status_code == 201 and r.json()["roles"] == ["CANDIDATE", "RECRUITER"]  # stable order (role id)
-    [action] = orchestrator.inputs("register")
+    [action] = workflows.inputs("RegistrationWorkflow")
     assert action["user"]["roles"] == ["CANDIDATE", "RECRUITER"]
     claims = jwt.decode(login(client, "both@example.com").json()["access_token"], options={"verify_signature": False})
     assert claims["roles"] == ["CANDIDATE", "RECRUITER"] and claims["name"] == "Ana Example"
 
 
-def test_registration_runs_the_register_action(client, orchestrator):
-    """Design v2.1: the orchestrator's RegistrationWorkflow creates the user (its commit step is our own
-    POST /internal/users). The workflow id never contains the email; the password never leaves as text."""
+def test_registration_starts_the_workflow_by_name(client, workflows, settings):
+    """Design v3.0: we start RegistrationWorkflow by name; its commit is our own create_user activity, which
+    writes the user AND its UserRegistered event. The workflow id is a UUID made from the email's hash (never
+    the email); the password never leaves as text."""
     import hashlib
 
+    from smarthire_common.workflow_ids import workflow_id
+
     user_id = register(client, "ana@example.com").json()["id"]
-    [(action, key, payload)] = orchestrator.actions
-    assert action == "register" and key == {"email_hash": hashlib.sha256(b"ana@example.com").hexdigest()}
+    [(name, wid, payload)] = workflows.runs
+    assert name == "RegistrationWorkflow"
+    assert wid == workflow_id("register", hashlib.sha256(b"ana@example.com").hexdigest())
     assert payload["user"]["id"] == user_id and payload["user"]["password_hash"].startswith("$argon2id$")
     assert "password" not in payload["user"]
+    [(event_type, payload)] = fetch_all(settings.database_url, "SELECT event_type, payload->'payload' FROM outbox")
+    assert event_type == "UserRegistered" and payload == {"user_id": user_id, "role": "CANDIDATE", "roles": ["CANDIDATE"]}
 
 
-def test_duplicate_email_is_refused_before_any_action(client, orchestrator):
+def test_duplicate_email_is_refused_before_any_workflow(client, workflows):
     register(client, "ana@example.com")
     assert register(client, "ANA@example.com").status_code == 409
-    assert len(orchestrator.actions) == 1  # the duplicate never started a workflow
+    assert len(workflows.runs) == 1  # the duplicate never started a workflow
 
 
-def test_orchestrator_down_means_503_and_no_user(client, orchestrator, settings):
-    orchestrator.down = True
+def test_temporal_down_means_503_and_no_user(client, workflows, settings):
+    workflows.down = True
     r = register(client, "ana@example.com")
     assert r.status_code == 503 and r.json()["error"]["code"] == "WORKFLOWS_UNAVAILABLE"
     assert fetch_one(settings.database_url, "SELECT count(*) FROM users")[0] == 0
 
 
-def test_create_user_step_is_safe_to_repeat(client, service_tokens, settings):
-    """Temporal may run the commit step again after a timeout: same id -> same user, no second row."""
+def test_create_user_step_is_safe_to_repeat(client, activities, settings):
+    """Temporal may run the commit step again after a timeout: same id -> same user, no second row or event."""
+    from temporalio.exceptions import ApplicationError
+
+    from tests.conftest import run_step
+
     user = {"id": "0190a0a0-0000-7000-8000-000000000001", "email": "rep@example.com",
             "password_hash": "$argon2id$x", "full_name": "Rep", "roles": ["CANDIDATE"]}
-    first = client.post("/internal/users", json=user, headers=service_tokens.headers())
-    again = client.post("/internal/users", json=user, headers=service_tokens.headers())
-    assert first.status_code == again.status_code == 200 and first.json() == again.json()
-    other = client.post("/internal/users", json={**user, "id": "0190a0a0-0000-7000-8000-000000000002"},
-                        headers=service_tokens.headers())
-    assert other.status_code == 409  # another user with the same email
-    assert client.post("/internal/users", json=user).status_code == 401  # orchestrator only
+    first = run_step(client, activities.create_user, user)
+    assert run_step(client, activities.create_user, user) == first
+    assert fetch_one(settings.database_url, "SELECT count(*) FROM outbox")[0] == 1  # one UserRegistered
+    with pytest.raises(ApplicationError) as caught:  # another user with the same email: a business "no"
+        run_step(client, activities.create_user, {**user, "id": "0190a0a0-0000-7000-8000-000000000002"})
+    assert caught.value.non_retryable and caught.value.details[0]["code"] == "EMAIL_ALREADY_REGISTERED"
 
 
 def test_register_validation(client):

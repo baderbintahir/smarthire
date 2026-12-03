@@ -196,68 +196,46 @@ class TokenFactory:
         return {"Authorization": f"Bearer {self.mint(**kwargs)}"}
 
 
-class ServiceTokenFactory:
-    """Orchestrator tokens for tests of internal endpoints (design v2.1). Pass `key_provider` to the
-    service's create_app() (as `service_key_provider`), then call endpoints with `headers()`.
+class FakeWorkflows:
+    """Stands in for WorkflowStarter in a service's tests (design v3.0). It records every run and runs ONLY the
+    workflow's commit, by calling the service's own commit activity in-process: the commit is tested for real,
+    follow-ups are not (the orchestrator's tests cover them). A business "no" comes back as the AppError the
+    real starter would raise.
 
-        service_tokens = ServiceTokenFactory()
-        client.post("/internal/users", json=..., headers=service_tokens.headers(idempotency_key="wf-1:1"))
-    """
-
-    def __init__(self) -> None:
-        from cryptography.hazmat.primitives.asymmetric import rsa
-
-        from smarthire_common.auth import StaticKeyProvider
-        from smarthire_common.service_auth import ServiceTokenSigner
-
-        self.signer = ServiceTokenSigner(rsa.generate_private_key(public_exponent=65537, key_size=2048))
-        self.key_provider = StaticKeyProvider({self.signer.kid: self.signer._key.public_key()})
-
-    def headers(self, *, idempotency_key: str | None = None) -> dict[str, str]:
-        import uuid
-
-        return {**self.signer.headers(), "Idempotency-Key": idempotency_key or f"test-{uuid.uuid4()}"}
-
-
-class FakeOrchestrator:
-    """Stands in for the orchestrator in a service's tests (design v2.1). It records every action and runs
-    ONLY its commit step, by calling the service's own internal endpoint in-process with a valid service
-    token: the commit endpoint is tested for real, follow-ups are not (the orchestrator's tests cover them).
-
-        fake = FakeOrchestrator(service_tokens, {"register": lambda i: ("POST", "/internal/users", i["user"])})
-        app = create_app(settings, orchestrator=fake, service_key_provider=service_tokens.key_provider)
-        fake.bind(app)
+        fake = FakeWorkflows({"RegistrationWorkflow": lambda i: activities.create_user(i["user"])})
+        app = create_app(settings, workflows=fake)
         fake.down = True   # -> 503 WORKFLOWS_UNAVAILABLE, nothing written
     """
 
-    def __init__(self, service_tokens: "ServiceTokenFactory", commits: dict) -> None:
-        self._tokens, self._commits = service_tokens, commits
-        self._app = None
-        self.actions: list[tuple[str, dict, dict]] = []  # (action, key, input)
+    def __init__(self, commits: dict) -> None:
+        self._commits = commits
+        self.runs: list[tuple[str, str, dict]] = []  # (workflow, id, input)
         self.down = False
 
-    def bind(self, app) -> None:
-        self._app = app
+    def start(self) -> None:
+        pass
 
-    def inputs(self, action: str) -> list[dict]:
-        return [i for a, _, i in self.actions if a == action]
+    def inputs(self, workflow: str) -> list[dict]:
+        return [i for w, _, i in self.runs if w == workflow]
 
-    async def run_action(self, action: str, *, key: dict, input: dict) -> dict:
-        import httpx
+    def ids(self, workflow: str) -> list[str]:
+        return [wid for w, wid, _ in self.runs if w == workflow]
 
-        from smarthire_common.errors import AppError, WorkflowsUnavailableError
+    async def run(self, workflow: str, *, id: str, input: dict, **_options) -> dict:
+        from temporalio.exceptions import ApplicationError
+
+        from smarthire_common.activities import BUSINESS_ERROR, as_app_error
+        from smarthire_common.errors import WorkflowsUnavailableError
 
         if self.down:
             raise WorkflowsUnavailableError()
-        self.actions.append((action, key, input))
-        method, path, body = self._commits[action](input)
-        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=self._app), base_url="http://service") as client:
-            response = await client.request(method, path, json=body, headers=self._tokens.headers())
-        if response.is_success:
-            return response.json() if response.content else {}
-        error = response.json()["error"]
-        raise AppError(error["message"], code=error["code"], http_status=response.status_code,
-                       details=error.get("details"))
+        self.runs.append((workflow, id, input))
+        try:
+            return await self._commits[workflow](input)
+        except ApplicationError as err:
+            if err.type == BUSINESS_ERROR:
+                raise as_app_error(err) from None
+            raise
 
     async def aclose(self) -> None:
         pass

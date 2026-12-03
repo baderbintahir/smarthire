@@ -29,9 +29,9 @@ def get_signing_key(request: Request) -> SigningKey:
     return request.app.state.signing_key
 
 
-def get_orchestrator(request: Request):
+def get_workflows(request: Request):
     """The client that starts actions (design v2.1); tests put a fake one in app.state."""
-    return request.app.state.orchestrator
+    return request.app.state.workflows
 
 
 def get_login_rate_limiter(

@@ -11,7 +11,7 @@ from app.api.deps import (
     CurrentUser,
     get_current_user,
     get_login_rate_limiter,
-    get_orchestrator,
+    get_workflows,
     get_settings,
     get_signing_key,
     require_role,
@@ -49,12 +49,13 @@ def _clear_refresh_cookie(response: Response, settings: Settings) -> None:
 
 @router.post("/register", status_code=status.HTTP_201_CREATED, response_model=UserOut)
 async def register(body: RegisterRequest, session: AsyncSession = Depends(get_session),
-                   orchestrator=Depends(get_orchestrator)):
-    """Design v2.1: the orchestrator's RegistrationWorkflow creates the user (its first step, which we wait
-    for), then the candidate profile and the analytics fact. Orchestrator down -> 503, no user created."""
+                   workflows=Depends(get_workflows)):
+    """Design v3.0: we start the orchestrator's RegistrationWorkflow by name; its first step (our own
+    create_user activity, which we wait for) creates the user and its UserRegistered event, then the
+    workflow creates the candidate profile. Temporal down -> 503, no user created."""
     return await registration.register_user(
         session,
-        orchestrator,
+        workflows,
         email=body.email,
         password=body.password,
         full_name=body.full_name,

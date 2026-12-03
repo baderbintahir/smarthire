@@ -1,16 +1,21 @@
-"""Candidate's actions (design v2.0/2.1, flow W9).
+"""Candidate's workflow (design v3.0, flow W9). Started by Candidate by name.
 
-ResumeProcessingWorkflow   action "upload-resume"   id resume-{resume id}
-    commit: register_resume (Candidate)  ->  parse_resume (candidate-parser)  ->  index_resume (semantic index)
+ResumeProcessingWorkflow   id workflow_id("resume", resume id)
+    commit: register_resume (candidate-tq)  ->  parse_resume (resume-tq, the candidate-parser container)  ->
+    index_resume (semantic-tq). Parser down for an hour or indexing given up: record_resume_failure
+    (candidate-tq) writes a SystemFailure, counted by Analytics
 The file is already in MinIO when the workflow starts; only its object key travels through Temporal
 (payloads are limited to about 2 MB, and files have no business in a workflow history)."""
 
 from datetime import timedelta
 
 from temporalio import workflow
+from temporalio.common import RetryPolicy
 from temporalio.exceptions import ActivityError
 
-from app.workflows.base import COMMIT_RETRY, CommitFirst, business_error, call
+from app.workflows.base import CANDIDATE, COMMIT_RETRY, RESUME_PARSER, SEMANTIC, CommitFirst, business_error, step
+
+FAILURE_RETRY = RetryPolicy(initial_interval=timedelta(seconds=2), maximum_interval=timedelta(seconds=60))
 
 
 @workflow.defn
@@ -23,22 +28,22 @@ class ResumeProcessingWorkflow(CommitFirst):
         try:
             # Parsing a big PDF takes seconds: a generous per-attempt timeout, and give up after an hour
             # of the parser being down (the resume stays UPLOADED and can be uploaded again)
-            await call("parse_resume", "candidate_parser", "POST", f"/internal/resumes/{resume_id}/parse",
-                       timeout_seconds=120, give_up_after=timedelta(hours=1))
+            await step("parse_resume", RESUME_PARSER, resume_id, timeout_seconds=120, give_up_after=timedelta(hours=1))
         except ActivityError as err:
             if business_error(err) is not None:
                 return "UNREADABLE"  # 422: the file can't be read; the resume is FAILED with the reason
+            await step("record_resume_failure", CANDIDATE, resume_id, "resume_parser", retry=FAILURE_RETRY)
             return "PARSER_UNAVAILABLE"
         try:
             # Phase 15: the resume becomes searchable by meaning. Not needed to apply or be scored (Scoring
             # uses the rule-based score alone without it), so giving up after an hour only loses search
-            await call("index_resume", "semantic", "PUT", f"/internal/resume-vectors/{resume_id}",
-                       give_up_after=timedelta(hours=1))
+            await step("index_resume", SEMANTIC, resume_id, give_up_after=timedelta(hours=1))
         except ActivityError:
+            await step("record_resume_failure", CANDIDATE, resume_id, "semantic_index", retry=FAILURE_RETRY)
             return "PARSED_NOT_INDEXED"
         return "PARSED"
 
     @workflow.update
     async def commit(self, params: dict) -> dict:
         return await self.run_commit(
-            lambda: call("register_resume", "candidate", "POST", "/internal/resumes", params["resume"], retry=COMMIT_RETRY))
+            lambda: step("register_resume", CANDIDATE, params["resume"], retry=COMMIT_RETRY))

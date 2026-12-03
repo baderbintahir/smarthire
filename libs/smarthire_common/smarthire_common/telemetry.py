@@ -10,8 +10,8 @@ Finished spans are batched and sent over OTLP/HTTP to Jaeger in a background thr
 waits for (or fails because of) the tracing backend.
 
 Asynchronous hops carry the same W3C context: Temporal in workflow/activity headers (temporal.py's
-TracingInterceptor), then plain HTTP (traceparent) from the orchestrator's steps to each service's internal
-endpoint. So one trace follows a request through the orchestrator's workflow into every service (design v2.1)."""
+TracingInterceptor: request -> workflow -> each service's activity), Kafka in message headers (kafka.py,
+outbox.py). So one trace follows a request through the workflow and on into the events it produced."""
 
 import logging
 

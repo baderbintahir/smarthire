@@ -15,6 +15,7 @@ from smarthire_common.testing import run  # noqa: F401  (re-exported for the tes
 
 from app.config import Settings
 from app.main import create_app
+from app.workflows.activities import IdentityActivities
 
 SERVICE_DIR = Path(__file__).resolve().parents[1]
 
@@ -61,36 +62,40 @@ def settings(migrated, database_url, redis_url, private_key_path) -> Settings:
         jwt_private_key_path=private_key_path,
         login_max_failures_per_email=3,  # small limits keep the rate-limit tests short
         login_max_failures_per_ip=6,
+        temporal_enabled=False,  # no Temporal, no Kafka: workflows are faked, events stay in the outbox table
+        kafka_enabled=False,
         _env_file=None,
     )
 
 
-@pytest.fixture(scope="session")
-def service_tokens():
-    return testing.ServiceTokenFactory()  # the orchestrator's tokens for /internal/*
-
-
-# The commit step of each action, exactly as the orchestrator's workflows call it (design v2.1)
-COMMITS = {
-    "register": lambda i: ("POST", "/internal/users", i["user"]),
-    "grant-role": lambda i: ("POST", f"/internal/users/{i['user_id']}/roles",
-                             {"role": i["role"], "granted_by": i["granted_by"]}),
-    "revoke-role": lambda i: ("DELETE", f"/internal/users/{i['user_id']}/roles/{i['role']}", None),
-}
+@pytest.fixture
+def activities(settings) -> IdentityActivities:
+    return IdentityActivities(settings)
 
 
 @pytest.fixture
-def orchestrator(service_tokens):
-    return testing.FakeOrchestrator(service_tokens, COMMITS)
+def workflows(activities):
+    """Stands in for Temporal: each workflow's commit = our own activity, exactly as the orchestrator calls it."""
+    def role_change(i: dict):
+        if "revoked_by" in i:
+            return activities.revoke_role(i["user_id"], i["role"], i["revoked_by"])
+        return activities.grant_role(i["user_id"], i["role"], i["granted_by"])
+
+    return testing.FakeWorkflows({"RegistrationWorkflow": lambda i: activities.create_user(i["user"]),
+                                  "RoleChangeWorkflow": role_change})
+
+
+def run_step(client, activity, *args):
+    """Run one of our activities in the app's event loop (where its DB engine lives), as a worker would."""
+    return client.portal.call(activity, *args)
 
 
 @pytest.fixture
-def client(settings, orchestrator, service_tokens):
-    # CASCADE also empties user_roles; the seeded roles table stays
-    run(testing.truncate(settings.database_url, ["users"]))
+def client(settings, workflows):
+    # CASCADE also empties user_roles
+    run(testing.truncate(settings.database_url, ["users", "outbox"]))
     run(testing.flush_redis(settings.redis_url))
-    app = create_app(settings, orchestrator=orchestrator, service_key_provider=service_tokens.key_provider)
-    orchestrator.bind(app)
+    app = create_app(settings, workflows=workflows)
     # https: the refresh cookie is Secure, so the client only sends it back over https
     with TestClient(app, base_url="https://testserver") as c:
         yield c

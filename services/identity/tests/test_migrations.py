@@ -20,6 +20,7 @@ async def test_schema_names_match_appendix_e4_exactly(migrated, database_url):
     assert await schema_object_names(database_url, "identity") == {
         "pk_users", "uq_users_email_lower",
         "pk_user_roles", "fk_user_roles_user_id_users", "ix_user_roles_role",
+        "pk_outbox", "uq_outbox_event_id", "ix_outbox_unpublished",  # E.10, back in design v3.0
     }
 
 

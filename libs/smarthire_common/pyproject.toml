@@ -13,6 +13,7 @@ dependencies = [
     "redis>=5.0",
     "pyjwt[crypto]>=2.9",  # JWT verification (RS256)
     "httpx>=0.27",  # JWKS fetching
+    "confluent-kafka[json,schemaregistry]>=2.6",  # events (design v3.0: back for analytics and notifications)
     "prometheus-client>=0.21",  # /metrics (Phase 13)
     # Tracing (Phase 13): SDK, OTLP/HTTP exporter to Jaeger, auto-instrumentation of the libraries we use
     "opentelemetry-sdk>=1.30",
@@ -36,6 +37,8 @@ dev = [
     "httpx>=0.27",
     "fakeredis>=2.23",
     "testcontainers[postgres]>=4.8",
+    "temporalio>=1.9",  # tests of activities.py (the temporal extra in services)
+    "jsonschema>=4.23",  # event schema tests
 ]
 
 [build-system]

@@ -6,6 +6,7 @@ from smarthire_common.config import BaseServiceSettings
 class Settings(BaseServiceSettings):
     service_name: str = "identity"
     port: int = 8001
+    activity_task_queue: str = "identity-tq"  # design v3.0: create_user, grant_role, revoke_role
     database_url: str  # postgresql+asyncpg://identity_user:<pw>@postgres:5432/smarthire
     db_schema: str = "identity"
     redis_url: str = "redis://localhost:6379/0"
