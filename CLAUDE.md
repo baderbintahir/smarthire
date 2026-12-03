@@ -108,9 +108,9 @@ Update this as steps finish. Mark `[x]` only when "Done when" is verified.
 - [x] Phase 16 AI assistant (part-b): [x] 16.1 Claude client + breaker · [x] 16.2 tools · [x] 16.3 recruiter graph · [x] 16.4 candidate graph · [x] 16.5 SSE endpoints + conversations · [x] 16.6 ranking jobs · [x] 16.7 metrics/tracing (ai_assistant 19, orchestrator 36)
 - [x] Phase 17 Testing, docs, polish (part-b): [x] 17.1 contract tests (35) · [x] 17.2 e2e journey (1) · [x] 17.3 README · [x] 17.4 rule review; tag v1.0 pending the user's go (and 14.6)
 
-- [ ] Phase 18 Review 2 (design v3.0, branch `feedback-1`): [x] F1 docs · [ ] F2 Temporal by name + activities · [ ] F3 Kafka back · [ ] F4 analytics on Kafka + TimescaleDB · [ ] F5 notification on Kafka + in-app · [ ] F6 tests/docs/Postman
+- [ ] Phase 18 Review 2 (design v3.0, branch `feedback-1`): [x] F1 docs · [x] F2 Temporal by name + activities · [x] F3 Kafka back · [x] F4 analytics on Kafka + TimescaleDB · [x] F5 notification on Kafka + in-app · [x] F6 live suites + Postman (workflows 14, e2e 1, gateway 14, newman 53/36/0); full rewrite of architecture.html's v2.1 sections still open
 
-**Next step:** Phase 18 F2 on `feedback-1`. Before that, Phases 0-17 were built and merged into `main` (2026-11-30; `part-b` = main, stash dropped). Open: the user adds `ANTHROPIC_API_KEY` (and optionally `LLM_MODEL`) to `.env` + `.env.example` (Claude can't edit `.env*`), then a live check with a real model (`make test-e2e` takes the streamed-answer branch), then tag v1.0. v0.1-core still needs the 14.6 screenshots.
+**Next step:** Phase 18 is built and verified live on `feedback-1` (not pushed, not merged). Open: rewrite the v2.1 sections of architecture.html (the Review 2 entry supersedes them), then merge to main when the user asks. Before that, Phases 0-17 were built and merged into `main` (2026-11-30; `part-b` = main, stash dropped). Open: the user adds `ANTHROPIC_API_KEY` (and optionally `LLM_MODEL`) to `.env` + `.env.example` (Claude can't edit `.env*`), then a live check with a real model (`make test-e2e` takes the streamed-answer branch), then tag v1.0. v0.1-core still needs the 14.6 screenshots.
 
 ## Decisions & notes
 (Append facts future sessions need that aren't obvious from the code, e.g.
@@ -896,3 +896,18 @@ chosen library variants, deviations from the plan, ports changed, known TODOs.)
   Kafka + Schema Registry for events (no Celery/RabbitMQ); in-app = stored list + SSE via Redis pub/sub;
   workflow ids = uuid5 of the natural key. Assignment docs: ~/Downloads/SmartHire/*.docx (tech stack lists
   Kafka + Schema Registry and Celery + RabbitMQ). Kafka-era code to restore is in git before 7eeeba4.
+- PHASE 18 BUILT (2026-12-03, `feedback-1`, not merged). Unit suites: chassis 109, orchestrator 31, identity 55,
+  candidate 86, job 82, application 80, enrichment 13, semantic 16, scoring 15, assistant 19, analytics 14,
+  notification 16, contracts 3. Chassis: workflow_ids.py (uuid5), workflows.py (WorkflowStarter, workflow_starter,
+  start_activity_worker), activities.py (@step: 4xx AppError -> non-retryable BusinessError), codec.py (moved from
+  the orchestrator); events/outbox/kafka/mongo_outbox restored (outbox.add_outbox_event_once for fixed event ids);
+  service_auth / internal / orchestrator_client removed; testing.FakeWorkflows; service_postgres(timescale=True).
+  Every Temporal service mounts secrets/orchestrator/payload.key at /run/secrets/temporal/payload.key (compose
+  anchor x-temporal-key). Tests call activities in the app's loop with `client.portal.call(activity, ...)`.
+  Postgres image smarthire-postgres:16-timescale (infra/postgres/Dockerfile, TimescaleDB 2.32 on Debian
+  postgres:16; `docker compose build postgres` before analytics tests); extensions.sql via one-shot
+  postgres-extensions. Kafka reuses the old kafkadata volume. Analytics `python -m app.cli refresh` refreshes the
+  continuous aggregates; there is no rebuild any more. Host python3 is 3.9 (no `X | None` in host scripts).
+  Backup of the DB before the switch: /tmp/smarthire-f2/pg_before_v3.sql (temporary).
+- Phase 18 live gotchas: APISIX did NOT hot-reload the new notifications route (restart the gateway after
+  editing apisix.yaml if a new route 404s); Postman now registers fresh emails each run (pre-request scripts).

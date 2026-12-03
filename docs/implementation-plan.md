@@ -1211,29 +1211,41 @@ You understand your system when you can do each of these **yourself**, then conf
 
 ---
 
-# Appendix A — Actions and workflows (design v2.1; Kafka topics before v2.0, see git history)
+# Appendix A — Workflows and events (design v3.0)
 
-Services start actions with `POST /actions/{action}` on the orchestrator; every workflow runs there.
+Services start workflows BY NAME with their own Temporal client (`WorkflowStarter.run`); the orchestrator defines
+them. Workflow ids are `uuid5` of the natural key (`smarthire_common.workflow_ids.workflow_id(kind, *key)`).
 
-| Action | Started by | Workflow | Workflow id | Commit step |
+| Workflow | Started by | id = workflow_id(...) | Commit activity (queue) | Then |
 | --- | --- | --- | --- | --- |
-| register | Identity | RegistrationWorkflow | register-{sha256(email)} | POST identity /internal/users |
-| grant-role, revoke-role | Identity | RoleChangeWorkflow | role-{user}-{role}-grant / -revoke (rerunnable) | POST / DELETE identity /internal/users/{id}/roles |
-| publish-job, edit-ready-job | Job | JobPublishingWorkflow | publish-{job}-v{version} | POST job /internal/jobs/{id}/processing |
-| close-job | Job | JobClosingWorkflow | close-{job} | POST job /internal/jobs/{id}/close |
-| upload-resume | Candidate | ResumeProcessingWorkflow | resume-{resume} | POST candidate /internal/resumes |
-| apply | Application | ApplicationWorkflow | application-{job}-{candidate} | POST application /internal/applications |
-| change-stage, decide, withdraw | Application | ApplicationActionWorkflow | stage-{app}-v{version}, decision-{app}, withdraw-{app} | POST application /internal/applications/{id}/... |
-| record-assistant-usage | AI Assistant | AssistantUsageWorkflow | assistant-usage-{message} | POST analytics /internal/facts (AssistantQueryCompleted) |
-| rank-applicants | AI Assistant | AssistantRankingWorkflow | assistant-job-{assistant job} | POST ai_assistant /internal/assistant-jobs, then one rank_batch step per 25 applications, finish |
-| (child of the above) | | SendEmailWorkflow | email-{parent id}-{template} | none |
+| RegistrationWorkflow | Identity | "register", sha256(email) | create_user (identity-tq) | create_candidate_profile (candidate-tq) |
+| RoleChangeWorkflow (rerunnable) | Identity | "role", user, role, grant/revoke | grant_role / revoke_role (identity-tq) | create_candidate_profile on a CANDIDATE grant |
+| ResumeProcessingWorkflow | Candidate | "resume", resume | register_resume (candidate-tq) | parse_resume (resume-tq), index_resume (semantic-tq), record_resume_failure (candidate-tq) |
+| JobPublishingWorkflow | Job | "publish-job", job, version | request_publish (job-tq) | sync_job_replica (application-tq), build_structured_job (enrichment-tq), index_job_vector (semantic-tq), mark_ready / mark_failed (job-tq); compensations delete_job_vector, delete_structured_job |
+| JobClosingWorkflow | Job | "close-job", job | close_job (job-tq) | close_job_applications (application-tq), signals, close_job_vectors (semantic-tq) |
+| ApplicationWorkflow | Application | "application", job, candidate | submit (application-tq) | score_application (scoring-tq), record_score_and_advance (application-tq) |
+| ApplicationActionWorkflow | Application | "stage", app, version / "decision", app / "withdraw", app | change_stage / decide / withdraw (application-tq) | withdraw signals the ApplicationWorkflow |
+| AssistantRankingWorkflow | AI assistant | "assistant-job", job | create_assistant_job (assistant-tq) | rank_batch, finish_assistant_job / fail_assistant_job |
 
-# Appendix B — Temporal task queues
+Events (Kafka, schemas in Schema Registry, written to the producer's outbox in the activity's transaction):
+
+| Topic | Events | Producer | Consumers |
+| --- | --- | --- | --- |
+| identity.users | UserRegistered, RoleGranted, RoleRevoked | identity | analytics |
+| jobs.lifecycle | JobReady, JobPublishFailed | job | analytics, notification |
+| applications.lifecycle | ApplicationSubmitted, ApplicationStageChanged, ApplicationDecisionMade | application | analytics, notification |
+| scoring.results | CandidateScored | scoring (Mongo outbox) | analytics |
+| system.failures | SystemFailure | application, candidate, notification, consumers' DLQ | analytics |
+| assistant.usage | AssistantQueryCompleted | ai_assistant (Mongo outbox) | analytics |
+
+# Appendix B — Temporal task queues (design v3.0)
 
 | Task queue | Worker lives in | Runs |
 | --- | --- | --- |
-| orchestrator-tq | orchestrator (2 replicas) | every workflow; the one activity `call_service` (an HTTP call to a service's /internal/* endpoint) |
-| (none for Part B) | | Phase 15's steps (`index_job_vector`, `delete_job_vector`, `close_job_vectors`, `index_resume`) and Phase 16's workflows (`AssistantUsageWorkflow`, `AssistantRankingWorkflow`) all run on orchestrator-tq |
+| orchestrator-tq | orchestrator (2 replicas) | every workflow (no activities) |
+| identity-tq, candidate-tq, job-tq, application-tq | the service of that name | its activities (app/workflows/activities.py) |
+| resume-tq | candidate-parser (Candidate image) | parse_resume |
+| enrichment-tq, scoring-tq, semantic-tq, assistant-tq | job_enrichment, scoring, semantic_index, ai_assistant | their activities |
 
 # Appendix C — Reusable prompts for Claude
 

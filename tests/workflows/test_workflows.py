@@ -1,17 +1,23 @@
-"""Workflows end to end against the RUNNING stack (design v2.1): `make up`, then `make test-workflows`.
+"""Workflows end to end against the RUNNING stack (design v3.0): `make up`, then `make test-workflows`.
 
-Real gateway and services, the real orchestrator and Temporal. These prove the wiring (actions, workflow
-ids, internal endpoints, service tokens, facts, emails); the logic itself is unit-tested in each service
-and in services/orchestrator (against a local Temporal dev server)."""
+Real gateway and services, the real orchestrator, Temporal and Kafka. These prove the wiring (workflows started
+by name, uuid5 workflow ids, activities on each service's queue, events -> facts, emails and in-app
+notifications); the logic itself is unit-tested in each service and in services/orchestrator."""
 
 import hashlib
 import json
 import subprocess
+import sys
 import time
 import uuid
+from pathlib import Path
 
 import httpx
 import pytest
+
+# The chassis' workflow ids (standard library only), without installing the chassis on the host
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "libs" / "smarthire_common" / "smarthire_common"))
+from workflow_ids import workflow_id as wid  # noqa: E402
 
 GATEWAY = "http://localhost:8000/api"
 MAILPIT = "http://localhost:8025/api/v1"
@@ -119,7 +125,7 @@ def candidate_with_parsed_resume(lines=None) -> tuple[str, dict]:
     wait_for(lambda: httpx.get(f"{GATEWAY}/candidates/me", headers=auth).json()["active_resume"]["status"] == "PARSED",
              timeout=30, what="the resume to be parsed")
     resume_id = httpx.get(f"{GATEWAY}/candidates/me", headers=auth).json()["active_resume"]["id"]
-    completed(f"resume-{resume_id}")  # Phase 15: index_resume runs after parsing; the workflow ends after it
+    completed(wid("resume", resume_id))  # Phase 15: index_resume runs after parsing; the workflow ends after it
     return candidate_id, auth
 
 
@@ -141,7 +147,7 @@ def emails_to(user_id: str) -> list[str]:
 def test_registering_a_candidate_runs_registration_workflow():
     user_id, login = register_and_login()
     email = sql(f"SELECT email FROM identity.users WHERE id = '{user_id}'")
-    info = completed(f"register-{hashlib.sha256(email.encode()).hexdigest()}")
+    info = completed(wid("register", hashlib.sha256(email.encode()).hexdigest()))
     assert info["type"]["name"] == "RegistrationWorkflow"
     auth = {"Authorization": f"Bearer {login.json()['access_token']}"}
     assert httpx.get(f"{GATEWAY}/candidates/me", headers=auth).status_code == 200  # the profile step ran
@@ -154,21 +160,22 @@ def test_recruiters_get_no_candidate_profile():
     assert sql(f"SELECT count(*) FROM candidate.candidates WHERE id = '{user_id}'") == "0"  # ...without a profile
 
 
-def test_orchestrator_down_means_503_and_nothing_written():
-    """Design v2.0's promise: an action either goes all the way or doesn't happen at all."""
+def test_temporal_down_means_503_and_nothing_written():
+    """Design v2.0's promise, unchanged in v3.0: an action either goes all the way or doesn't happen at all.
+    Services talk to Temporal themselves now, so it is Temporal (not the orchestrator) whose absence means 503."""
     email = f"wf-down-{uuid.uuid4().hex[:8]}@example.com"
-    assert compose("stop", "orchestrator").returncode == 0
+    assert compose("stop", "temporal").returncode == 0
     try:
         r = httpx.post(f"{GATEWAY}/identity/auth/register", timeout=20, json={
             "email": email, "password": "correct-horse", "roles": ["CANDIDATE"], "full_name": "Down Test"})
-        assert r.status_code == 503 and r.json()["error"]["code"] == "WORKFLOWS_UNAVAILABLE", r.text
+        assert r.status_code == 503 and r.json()["error"]["code"] in ("WORKFLOWS_UNAVAILABLE", "STILL_PROCESSING"), r.text
         assert r.headers["Retry-After"] == "5"
     finally:
-        compose("start", "orchestrator")
+        compose("start", "temporal")
     assert sql(f"SELECT count(*) FROM identity.users WHERE email = '{email}'") == "0"
-    wait_for(lambda: compose("exec", "-T", "orchestrator", "python", "-c",
-                             "import urllib.request; urllib.request.urlopen('http://localhost:8012/health/ready')"
-                             ).returncode == 0, timeout=60, what="the orchestrator to be ready again")
+    wait_for(lambda: compose("exec", "-T", "temporal", "temporal", "operator", "cluster", "health").returncode == 0,
+             timeout=60, what="Temporal to be back")
+    register()  # and everything works again (clients and workers reconnect by themselves)
 
 
 def test_recruiter_takes_candidate_role_but_cannot_apply_to_own_job():
@@ -177,8 +184,8 @@ def test_recruiter_takes_candidate_role_but_cannot_apply_to_own_job():
     rita = {"Authorization": f"Bearer {login.json()['access_token']}"}
     r = httpx.post(f"{GATEWAY}/identity/users/me/roles", json={"role": "CANDIDATE"}, headers=rita, timeout=15)
     assert r.status_code == 201 and r.json()["roles"] == ["CANDIDATE", "RECRUITER"]
-    completed(f"role-{rita_id}-CANDIDATE-grant")
-    assert facts_of("user_id", rita_id) == ["UserRegistered", "RoleGranted"]
+    completed(wid("role", rita_id, "CANDIDATE", "grant"))
+    assert wait_for(lambda: facts_of("user_id", rita_id) == ["UserRegistered", "RoleGranted"], what="both facts")
 
     # Refresh through the gateway: the cookie is Secure, and the test talks plain http to localhost
     refreshed = httpx.post(f"{GATEWAY}/identity/auth/refresh",
@@ -200,7 +207,7 @@ def test_recruiter_takes_candidate_role_but_cannot_apply_to_own_job():
 def test_publishing_runs_the_saga_to_ready():
     recruiter_id, token = register("RECRUITER")
     job = published_job(token)
-    info = completed(f"publish-{job['id']}-v1")
+    info = completed(wid("publish-job", job["id"], 1))
     assert info["type"]["name"] == "JobPublishingWorkflow"
     structured = httpx.get(f"http://localhost:8003/jobs/{job['id']}/structured").json()
     assert structured["skills"][:1] == ["python"] and "kafka" in structured["skills"]
@@ -231,7 +238,7 @@ def test_apply_close_and_nobody_else_can_apply():
     assert [(a["id"], a["candidate_name"]) for a in board] == [(application["id"], "Jane Doe")]
 
     assert httpx.post(f"{GATEWAY}/jobs/{job['id']}/close", headers=rec, timeout=15).status_code == 200
-    completed(f"close-{job['id']}")
+    completed(wid("close-job", job["id"]))
     assert sql(f"SELECT status FROM application.job_replica WHERE job_id = '{job['id']}'") == "CLOSED"
     _, other_token = register()
     late = apply({"Authorization": f"Bearer {other_token}"}, job["id"])
@@ -244,7 +251,7 @@ def test_apply_close_and_nobody_else_can_apply():
 def test_uploaded_resume_is_parsed_by_candidate_parser():
     candidate_id, auth = candidate_with_parsed_resume()
     resume = httpx.get(f"{GATEWAY}/candidates/me/resumes", headers=auth).json()["items"][0]
-    assert completed(f"resume-{resume['id']}")["type"]["name"] == "ResumeProcessingWorkflow"
+    assert completed(wid("resume", resume["id"]))["type"]["name"] == "ResumeProcessingWorkflow"
     parsed = json.loads(sql(f"SELECT parsed_data FROM candidate.resumes WHERE id = '{resume['id']}'"))
     assert "python" in parsed["skills"] and parsed["experience_years"] >= 9  # 2017 - present, from the PDF
 
@@ -260,7 +267,7 @@ def test_application_is_scored_screened_and_emailed_once():
     assert r.status_code == 202, r.text
     application = r.json()
 
-    info = completed(f"application-{job['id']}-{candidate_id}")
+    info = completed(wid("application", job["id"], candidate_id))
     assert info["type"]["name"] == "ApplicationWorkflow"
     row = httpx.get(f"{GATEWAY}/jobs/{job['id']}/applications", headers=rec).json()["items"][0]
     # must-haves: python + kubernetes ("k8s" in the resume) of 3 -> 70 * 2/3; other job skills (kafka, sql
@@ -273,11 +280,15 @@ def test_application_is_scored_screened_and_emailed_once():
     assert (row["status"], row["score_status"], row["score"]) == ("SCREENING", "SCORED", score["score"])
     history = httpx.get(f"{GATEWAY}/applications/{application['id']}", headers=auth).json()["history"]
     assert [h["to_stage"] for h in history] == ["SUBMITTED", "SCREENING"]
-    assert facts_of("application_id", application["id"]) == ["ApplicationSubmitted", "CandidateScored",
-                                                             "ApplicationStageChanged"]
+    assert wait_for(lambda: sorted(facts_of("application_id", application["id"])) == [
+        "ApplicationStageChanged", "ApplicationSubmitted", "CandidateScored"], what="the three facts from Kafka")
 
     expected = ["We received your application for Data Engineer", "Your application for Data Engineer: SCREENING"]
     wait_for(lambda: emails_to(candidate_id) == expected, timeout=60, what="the candidate's two emails")
+    # Review 2: the same two, in the app too (newest first), unread until opened
+    inbox = httpx.get(f"{GATEWAY}/notifications", headers=auth).json()
+    assert [n["title"] for n in inbox["items"]] == expected[::-1] and inbox["unread_count"] == 2
+    assert inbox["items"][0]["link"]["application_id"] == application["id"]
     apply(auth, job["id"], key)  # the same request again: answered from the Idempotency-Key, nothing re-runs
     time.sleep(5)
     assert emails_to(candidate_id) == expected
@@ -323,7 +334,7 @@ def test_a_step_whose_service_is_down_waits_then_finishes():
         assert board[0]["status"] == "SUBMITTED"  # waiting for the score
     finally:
         compose("start", "scoring")
-    completed(f"application-{job['id']}-{candidate_id}", timeout=120)  # backoff grows to a minute between tries
+    completed(wid("application", job["id"], candidate_id), timeout=120)  # backoff grows to a minute between tries
     assert httpx.get(f"{GATEWAY}/jobs/{job['id']}/applications", headers=rec).json()["items"][0]["status"] == "SCREENING"
 
 
@@ -348,14 +359,18 @@ def test_metrics_follow_what_happens():
     assert httpx.get(f"{GATEWAY}/analytics/metrics", headers=auth).status_code == 403  # candidates: no
 
 
-def test_rebuild_from_facts_gives_identical_numbers():
-    """The read model is a view of Analytics' own facts table: rebuild it (no need to stop the service)."""
+def test_refreshing_the_continuous_aggregates_changes_no_number():
+    """Design v3.0: the per-day series are TimescaleDB continuous aggregates; a refresh materializes what was
+    computed live until then, so the numbers stay the same."""
     _, token = register("RECRUITER")
     time.sleep(12)  # let in-flight facts land and the 10 s cache expire
     before = metrics(token)
-    out = compose("exec", "-T", "analytics", "python", "-m", "app.cli", "rebuild")
-    assert out.returncode == 0 and "rebuilt the analytics read model from" in out.stdout, out.stderr
-    assert metrics(token) == before
+    out = compose("exec", "-T", "analytics", "python", "-m", "app.cli", "refresh")
+    assert out.returncode == 0 and "refreshed" in out.stdout, out.stderr
+    time.sleep(11)  # the cache
+    after = metrics(token)
+    assert after["applications_over_time"] == before["applications_over_time"]
+    assert after["failures_last_30_days"] == before["failures_last_30_days"]
 
 
 # ---------- W16: the BFF ----------
@@ -382,7 +397,7 @@ def test_bff_application_view_degrades_without_scoring():
         compose("start", "scoring")
 
 
-# ---------- one trace across HTTP, the orchestrator, Temporal and the services' internal endpoints ----------
+# ---------- one trace across HTTP, Temporal, the services' activities and Kafka ----------
 
 
 def jaeger_trace(trace_id: str) -> set[tuple[str, str]]:
@@ -396,8 +411,8 @@ def jaeger_trace(trace_id: str) -> set[tuple[str, str]]:
 
 
 def test_one_trace_follows_an_apply_through_the_orchestrator():
-    """The test sends its own W3C traceparent, so it knows the trace id: the apply request, the
-    orchestrator's workflow and every step it called in other services are one trace."""
+    """The test sends its own W3C traceparent, so it knows the trace id: the apply request, the workflow it
+    started, the activities in Application and Scoring, and the events they published are one trace."""
     _, recruiter_token = register("RECRUITER")
     job = published_job(recruiter_token, required_skills=["Python"])
     _, auth = candidate_with_parsed_resume()
@@ -407,10 +422,10 @@ def test_one_trace_follows_an_apply_through_the_orchestrator():
 
     wanted = {
         ("gateway", "POST /api/applications"), ("application", "POST /applications"),  # the request
-        ("orchestrator", "POST /actions/{action}"),  # Application asks the orchestrator
-        ("application", "POST /internal/applications"),  # the commit step, back in Application
-        ("scoring", "POST /internal/scores"),  # a follow-up step
-        ("analytics", "POST /internal/facts"),  # the facts
+        ("application", "RunActivity:submit"),  # the commit, an activity back in Application
+        ("scoring", "RunActivity:score_application"),  # a follow-up step
+        ("analytics", "process ApplicationSubmitted"),  # the event, through Kafka
+        ("notification", "process ApplicationSubmitted"),
     }
     found = wait_for(lambda: wanted <= (spans := jaeger_trace(trace_id)) and spans, timeout=90,
                      what="the whole journey in Jaeger")

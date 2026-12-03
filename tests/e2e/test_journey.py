@@ -14,7 +14,7 @@ from pathlib import Path
 import httpx
 
 sys.path.insert(0, str(Path(__file__).parent.parent / "workflows"))  # reuse the workflow suite's helpers
-from test_workflows import (GATEWAY, apply, candidate_with_parsed_resume, completed, emails_to,  # noqa: E402
+from test_workflows import (GATEWAY, apply, candidate_with_parsed_resume, completed, emails_to, wid,  # noqa: E402
                             published_job, register, wait_for)
 
 
@@ -35,7 +35,7 @@ def test_the_whole_journey():
     r = apply(cand, job["id"])
     assert r.status_code == 202
     application = r.json()
-    completed(f"application-{job['id']}-{candidate_id}")
+    completed(wid("application", job["id"], candidate_id))
 
     board = httpx.get(f"{GATEWAY}/jobs/{job['id']}/applications", headers=rec).json()["items"]
     assert board[0]["status"] == "SCREENING" and board[0]["score"] is not None

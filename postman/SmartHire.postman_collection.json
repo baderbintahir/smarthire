@@ -30,7 +30,7 @@
                 "register"
               ]
             },
-            "description": "Role: public (no token). Body: `full_name` (required), `current_company` (optional), `roles` (one or both of CANDIDATE, RECRUITER; never ADMIN).\nSuccess: 201 Created, body `{id, full_name, current_company, roles, ...}`. Saves `id` into `candidateId`.",
+            "description": "Role: public (no token). Body: `full_name` (required), `current_company` (optional), `roles` (one or both of CANDIDATE, RECRUITER; never ADMIN).\nSuccess: 201 Created, body `{id, full_name, current_company, roles, ...}`. Saves `id` into `candidateId`.\nThe pre-request script makes a fresh `candidateEmail` each run.",
             "body": {
               "mode": "raw",
               "raw": "{\n  \"email\": \"{{candidateEmail}}\",\n  \"password\": \"{{password}}\",\n  \"full_name\": \"Ali Khan\",\n  \"roles\": [\n    \"CANDIDATE\"\n  ]\n}",
@@ -45,6 +45,16 @@
             }
           },
           "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "// a fresh address per run: the collection can be run again on the same database",
+                  "pm.collectionVariables.set('candidateEmail', `candidate-${Date.now()}@example.com`);"
+                ]
+              }
+            },
             {
               "listen": "test",
               "script": {
@@ -78,7 +88,7 @@
                 "register"
               ]
             },
-            "description": "Role: public (no token). Same body as any registration: `full_name`, optional `current_company` (current employer), `roles`.\nSuccess: 201 Created.",
+            "description": "Role: public (no token). Same body as any registration: `full_name`, optional `current_company` (current employer), `roles`.\nSuccess: 201 Created.\nThe pre-request script makes a fresh `recruiterEmail` each run.",
             "body": {
               "mode": "raw",
               "raw": "{\n  \"email\": \"{{recruiterEmail}}\",\n  \"password\": \"{{password}}\",\n  \"full_name\": \"Jane Recruiter\",\n  \"current_company\": \"Acme\",\n  \"roles\": [\n    \"RECRUITER\"\n  ]\n}",
@@ -91,7 +101,19 @@
             "auth": {
               "type": "noauth"
             }
-          }
+          },
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "// a fresh address per run: the collection can be run again on the same database",
+                  "pm.collectionVariables.set('recruiterEmail', `recruiter-${Date.now()}@example.com`);"
+                ]
+              }
+            }
+          ]
         },
         {
           "name": "Login (candidate)",
@@ -1813,7 +1835,149 @@
       ]
     },
     {
-      "name": "9 Wrap up (run last)",
+      "name": "9 Notifications (Review 2)",
+      "auth": {
+        "type": "bearer",
+        "bearer": [
+          {
+            "key": "token",
+            "value": "{{candidateToken}}",
+            "type": "string"
+          }
+        ]
+      },
+      "description": "Design v3.0: every event that means something to a user becomes an in-app notification (and an email). Run after folders 4-5: the candidate has notifications for the apply, the stage change and the decision. Live push: `GET /notifications/stream` (SSE; use curl -N, Postman shows it only once it closes).",
+      "item": [
+        {
+          "name": "My notifications",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/notifications?limit=20",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "notifications"
+              ],
+              "query": [
+                {
+                  "key": "limit",
+                  "value": "20"
+                }
+              ]
+            },
+            "description": "Role: any signed-in user, own notifications only. Newest first, with `unread_count` and `next_cursor`.\nSuccess: 200 OK. Saves the newest id into `notificationId`."
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('200 OK', () => pm.response.to.have.status(200));",
+                  "const body = pm.response.json();",
+                  "pm.test('has notifications', () => pm.expect(body.items.length).to.be.above(0));",
+                  "if (body.items.length) pm.collectionVariables.set('notificationId', body.items[0].id);"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Unread count",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/notifications/unread-count",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "notifications",
+                "unread-count"
+              ]
+            },
+            "description": "Role: any signed-in user.\nSuccess: 200 OK."
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('200 OK', () => pm.response.to.have.status(200));"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Mark one as read",
+          "request": {
+            "method": "POST",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/notifications/{{notificationId}}/read",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "notifications",
+                "{{notificationId}}",
+                "read"
+              ]
+            },
+            "description": "Role: the notification's owner (anyone else: 404).\nSuccess: 200 OK with `read_at` set."
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('200 OK', () => pm.response.to.have.status(200));",
+                  "pm.test('read', () => pm.expect(pm.response.json().read_at).to.not.equal(null));"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Mark all as read",
+          "request": {
+            "method": "POST",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/notifications/read-all",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "notifications",
+                "read-all"
+              ]
+            },
+            "description": "Role: any signed-in user.\nSuccess: 200 OK with `marked_read`."
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('200 OK', () => pm.response.to.have.status(200));"
+                ]
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "10 Wrap up (run last)",
       "description": "Ends the demo: close the job, try to withdraw, log out. Run after folders 1-8.",
       "item": [
         {
@@ -1950,7 +2114,7 @@
       ]
     },
     {
-      "name": "10 Admin",
+      "name": "11 Admin",
       "item": [
         {
           "name": "Login (admin)",
@@ -2145,6 +2309,35 @@
               }
             }
           ]
+        },
+        {
+          "name": "Notification templates",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/notifications/templates",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "notifications",
+                "templates"
+              ]
+            },
+            "description": "Role: ADMIN. The email / in-app templates (files in services/notification/app/templates/).\nSuccess: 200 OK."
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('200 OK', () => pm.response.to.have.status(200));"
+                ]
+              }
+            }
+          ]
         }
       ],
       "auth": {
@@ -2159,7 +2352,7 @@
       }
     },
     {
-      "name": "11 Internal (service-to-service, NOT via gateway)",
+      "name": "12 Internal (service-to-service, NOT via gateway)",
       "item": [
         {
           "name": "Identity: user contact",
@@ -2460,6 +2653,10 @@
     },
     {
       "key": "assistantJobId",
+      "value": ""
+    },
+    {
+      "key": "notificationId",
       "value": ""
     }
   ]

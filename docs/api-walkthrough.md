@@ -4,10 +4,11 @@ Every public API call, in the order that tests the whole application end to end.
 [`postman/SmartHire.postman_collection.json`](../postman/SmartHire.postman_collection.json) by
 `make api-walkthrough`; do not edit by hand.
 
-**Run it in Postman:** import the collection and use **Run collection** on folders 1-10, with a delay of
+**Run it in Postman:** import the collection and use **Run collection** on folders 1-11, with a delay of
 about 2500 ms between requests (publishing, resume parsing, indexing and scoring run in the background).
-Folder 8 is Part B: semantic search and the AI assistant. Verified end to end with newman on 2026-11-30:
-folders 1-9, 49 requests, 30 assertions, 0 failures (`npx newman run postman/SmartHire.postman_collection.json
+Folder 8 is Part B: semantic search and the AI assistant. Folder 9 (Review 2, design v3.0) is the in-app
+notifications the earlier steps produced. Verified end to end with newman on 2026-12-03: folders 1-10,
+53 requests, 36 assertions, 0 failures (`npx newman run postman/SmartHire.postman_collection.json
 --working-dir postman --delay-request 2500`; `--working-dir` lets it find the sample resume).
 
 **Before you start**
@@ -50,6 +51,7 @@ folders 1-9, 49 requests, 30 assertions, 0 failures (`npx newman run postman/Sma
 
 > Role: public (no token). Body: `full_name` (required), `current_company` (optional), `roles` (one or both of CANDIDATE, RECRUITER; never ADMIN).
 > Success: 201 Created, body `{id, full_name, current_company, roles, ...}`. Saves `id` into `candidateId`.
+> The pre-request script makes a fresh `candidateEmail` each run.
 
 Saves: `candidateId`
 
@@ -71,6 +73,7 @@ Saves: `candidateId`
 
 > Role: public (no token). Same body as any registration: `full_name`, optional `current_company` (current employer), `roles`.
 > Success: 201 Created.
+> The pre-request script makes a fresh `recruiterEmail` each run.
 
 ### 3. Login (candidate)
 
@@ -619,39 +622,73 @@ Saves: `assistantJobId`
 > Role: the recruiter who started it. `status` RUNNING, SUCCEEDED or FAILED; `progress {done, total}`; `result {ranking, summary}` (summary null without the model).
 > Success: 200 OK.
 
-## 9 Wrap up (run last)
+## 9 Notifications (Review 2)
+
+Design v3.0: every event that means something to a user becomes an in-app notification (and an email). Run after folders 4-5: the candidate has notifications for the apply, the stage change and the decision. Live push: `GET /notifications/stream` (SSE; use curl -N, Postman shows it only once it closes).
+
+### 46. My notifications
+
+`GET /api/notifications?limit=20` · Token: candidate token
+
+> Role: any signed-in user, own notifications only. Newest first, with `unread_count` and `next_cursor`.
+> Success: 200 OK. Saves the newest id into `notificationId`.
+
+Saves: `notificationId`
+
+### 47. Unread count
+
+`GET /api/notifications/unread-count` · Token: candidate token
+
+> Role: any signed-in user.
+> Success: 200 OK.
+
+### 48. Mark one as read
+
+`POST /api/notifications/{{notificationId}}/read` · Token: candidate token
+
+> Role: the notification's owner (anyone else: 404).
+> Success: 200 OK with `read_at` set.
+
+### 49. Mark all as read
+
+`POST /api/notifications/read-all` · Token: candidate token
+
+> Role: any signed-in user.
+> Success: 200 OK with `marked_read`.
+
+## 10 Wrap up (run last)
 
 Ends the demo: close the job, try to withdraw, log out. Run after folders 1-8.
 
-### 46. Close job
+### 50. Close job
 
 `POST /api/jobs/{{jobId}}/close` · Token: recruiter token
 
 > Role: RECRUITER (owner). Success: 200 OK. Applications still SUBMITTED are closed; ones the recruiter already acted on keep their state.
 
-### 47. Withdraw application
+### 51. Withdraw application
 
 `POST /api/applications/{{applicationId}}/withdraw` · Token: candidate token
 
 > Role: CANDIDATE (the applicant). Success: 200 OK while the application is active. In a full run the recruiter has already made a decision (folder 5), so this returns 409: a HIRED/REJECTED application is final.
 
-### 48. Logout all sessions
+### 52. Logout all sessions
 
 `POST /api/identity/auth/logout-all` · Token: candidate token
 
 > Role: any authenticated user (uses `candidateToken`). Revokes all sessions.
 > Success: 204 No Content. Demo: run at the end.
 
-### 49. Logout
+### 53. Logout
 
 `POST /api/identity/auth/logout` · Token: none
 
 > Role: public; authenticated by the httpOnly, Secure `refresh_token` cookie (path `/api/identity/auth`) set by Login. Postman's cookie jar keeps and sends it automatically.
 > Success: 204 No Content. Demo: run at the end.
 
-## 10 Admin
+## 11 Admin
 
-### 50. Login (admin)
+### 54. Login (admin)
 
 `POST /api/identity/auth/login` · Token: none
 
@@ -667,20 +704,20 @@ Ends the demo: close the job, try to withdraw, log out. Run after folders 1-8.
 
 Saves: `adminToken`
 
-### 51. Revoke access token (by jti)
+### 55. Revoke access token (by jti)
 
 `POST /api/identity/auth/revoke/:jti` · Token: admin token
 
 > Role: ADMIN. Revokes ONE access token: the pre-request script takes the jti from `candidateToken`. Success: 204 No Content; that token now gets 401 at the gateway.
 
-### 52. Suspend user
+### 56. Suspend user
 
 `POST /api/identity/users/{{candidateId}}/suspend` · Token: admin token
 
 > Role: ADMIN. Uses `candidateId` (equal to the Identity user id) as the target.
 > Success: 204 No Content.
 
-### 53. Grant a role
+### 57. Grant a role
 
 `POST /api/identity/users/{{candidateId}}/roles` · Token: admin token
 
@@ -693,69 +730,76 @@ Saves: `adminToken`
 > Role: ADMIN. Grants any role (ADMIN included) to `candidateId`.
 > Success: 201 Created (409 ROLE_ALREADY_HELD). Emits `RoleGranted`.
 
-### 54. Revoke a role
+### 58. Revoke a role
 
 `DELETE /api/identity/users/{{candidateId}}/roles/RECRUITER` · Token: admin token
 
 > Role: ADMIN. Takes the role away and bumps `token_version` + sets `revoked_before`: the user's current tokens stop working everywhere; they log in again or refresh.
 > Success: 204 No Content (404 ROLE_NOT_HELD; 409 LAST_ROLE if it is their only role). Emits `RoleRevoked`.
 
-## 11 Internal (service-to-service, NOT via gateway)
+### 59. Notification templates
+
+`GET /api/notifications/templates` · Token: admin token
+
+> Role: ADMIN. The email / in-app templates (files in services/notification/app/templates/).
+> Success: 200 OK.
+
+## 12 Internal (service-to-service, NOT via gateway)
 
 Direct service URLs inside the local environment. These endpoints are not exposed through the gateway and take no token.
 
 Not part of the flow: these call services directly (not through the gateway), for debugging. Paths are full URLs.
 
-### 55. Identity: user contact
+### 60. Identity: user contact
 
 `GET http://localhost:8001/internal/users/{{candidateId}}/contact` · Token: none
 
 > Internal service-to-service endpoint. Not exposed through the gateway; no token. Called by Notification.
 > Success: 200 OK.
 
-### 56. Candidate: resume for scoring
+### 61. Candidate: resume for scoring
 
 `GET http://localhost:8004/internal/candidates/{{candidateId}}/resume` · Token: none
 
 > Internal service-to-service endpoint. Not exposed through the gateway; no token. Called by Scoring.
 > Success: 200 OK.
 
-### 57. Job Enrichment: structured job
+### 62. Job Enrichment: structured job
 
 `GET http://localhost:8003/jobs/{{jobId}}/structured` · Token: none
 
 > Internal service-to-service endpoint. Not exposed through the gateway; no token.
 > Success: 200 OK.
 
-### 58. Job Enrichment: search jobs
+### 63. Job Enrichment: search jobs
 
 `GET http://localhost:8003/search/jobs?q=python` · Token: none
 
 > Internal service-to-service endpoint. Not exposed through the gateway; no token.
 > Success: 200 OK.
 
-### 59. Scoring: score
+### 64. Scoring: score
 
 `GET http://localhost:8006/scores/{{applicationId}}` · Token: none
 
 > Internal service-to-service endpoint. Not exposed through the gateway; no token. Called by the BFF.
 > Success: 200 OK.
 
-### 60. Application: board summary
+### 65. Application: board summary
 
 `GET http://localhost:8005/jobs/{{jobId}}/applications/summary` · Token: none
 
 > Internal service-to-service endpoint. Not exposed through the gateway; no token. Called by the BFF. Application runs 2 replicas without a host port; call it from inside the Compose network.
 > Success: 200 OK.
 
-### 61. Semantic index: resume-to-job similarity
+### 66. Semantic index: resume-to-job similarity
 
 `GET http://localhost:8009/internal/similarity?job_id={{jobId}}&candidate_id={{candidateId}}` · Token: none
 
 > Internal service-to-service endpoint. Not exposed through the gateway; no token (a read, protected by the network). Called by Scoring.
 > Success: 200 OK, `{similarity}` 0..1; 404 if the job or resume isn't indexed.
 
-### 62. Candidate: resume text (for indexing)
+### 67. Candidate: resume text (for indexing)
 
 `GET http://localhost:8004/internal/resumes/{{resumeId}}/text` · Token: none
 

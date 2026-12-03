@@ -26,10 +26,11 @@ Every public API call, in the order that tests the whole application end to end.
 [`postman/SmartHire.postman_collection.json`](../postman/SmartHire.postman_collection.json) by
 `make api-walkthrough`; do not edit by hand.
 
-**Run it in Postman:** import the collection and use **Run collection** on folders 1-10, with a delay of
+**Run it in Postman:** import the collection and use **Run collection** on folders 1-11, with a delay of
 about 2500 ms between requests (publishing, resume parsing, indexing and scoring run in the background).
-Folder 8 is Part B: semantic search and the AI assistant. Verified end to end with newman on 2026-11-30:
-folders 1-9, 49 requests, 30 assertions, 0 failures (`npx newman run postman/SmartHire.postman_collection.json
+Folder 8 is Part B: semantic search and the AI assistant. Folder 9 (Review 2, design v3.0) is the in-app
+notifications the earlier steps produced. Verified end to end with newman on 2026-12-03: folders 1-10,
+53 requests, 36 assertions, 0 failures (`npx newman run postman/SmartHire.postman_collection.json
 --working-dir postman --delay-request 2500`; `--working-dir` lets it find the sample resume).
 
 **Before you start**
