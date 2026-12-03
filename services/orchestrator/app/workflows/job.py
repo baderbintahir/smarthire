@@ -57,16 +57,16 @@ class JobPublishingWorkflow(CommitFirst):
         stored = indexed = False
         current = "build_structured_job"
         try:
-            await step(current, ENRICHMENT, job_id, version, job["description"], job["required_skills"],
+            await step("build_structured_job", ENRICHMENT, job_id, version, job["description"], job["required_skills"],
                        retry=STEP_RETRY, give_up_after=STEP_LIMIT)
             stored = True
             current = "index_job_vector"  # Phase 15: a job is READY only once it is searchable by meaning
-            await step(current, SEMANTIC, job_id, version,
+            await step("index_job_vector", SEMANTIC, job_id, version,
                        {"recruiter_id": job["recruiter_id"], "title": job["title"], "description": job["description"],
                         "required_skills": job["required_skills"]}, retry=STEP_RETRY, give_up_after=STEP_LIMIT)
             indexed = True
             current = "mark_ready"
-            ready = await step(current, JOB, job_id, version, retry=STEP_RETRY, give_up_after=STEP_LIMIT)
+            ready = await step("mark_ready", JOB, job_id, version, retry=STEP_RETRY, give_up_after=STEP_LIMIT)
         except ActivityError as err:
             # Undo the completed steps, in reverse order
             if indexed:

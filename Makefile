@@ -36,7 +36,7 @@ test-gateway: ## Check the gateway (APISIX) config against the RUNNING stack (ma
 test-workflows: ## Check workflows end to end against the RUNNING stack (make up first)
 	uv run --no-project --with pytest --with httpx --with pypdf --with python-docx pytest tests/workflows -q
 
-test-contracts: ## Every orchestrator step matches a real endpoint of its service (no stack needed)
+test-contracts: ## Every activity a workflow calls is registered; every workflow a service starts exists (no stack)
 	uv run --no-project --with pytest pytest tests/contracts -q
 
 test-e2e: ## The whole journey through the gateway, assistant included (RUNNING stack)

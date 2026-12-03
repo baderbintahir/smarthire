@@ -105,9 +105,11 @@ class ApplicationActionWorkflow(CommitFirst):
     async def commit(self, params: dict) -> dict:
         application_id = params["application_id"]
         if "to_stage" in params:
-            name, args = "change_stage", [params[k] for k in ("to_stage", "version", "reason", "actor_id")]
-        elif "decision" in params:
-            name, args = "decide", [params[k] for k in ("decision", "version", "reason", "actor_id")]
-        else:
-            name, args = "withdraw", []
-        return await self.run_commit(lambda: step(name, APPLICATION, application_id, *args, retry=COMMIT_RETRY))
+            return await self.run_commit(lambda: step(
+                "change_stage", APPLICATION, application_id, *[params[k] for k in ("to_stage", "version", "reason", "actor_id")],
+                retry=COMMIT_RETRY))
+        if "decision" in params:
+            return await self.run_commit(lambda: step(
+                "decide", APPLICATION, application_id, *[params[k] for k in ("decision", "version", "reason", "actor_id")],
+                retry=COMMIT_RETRY))
+        return await self.run_commit(lambda: step("withdraw", APPLICATION, application_id, retry=COMMIT_RETRY))
