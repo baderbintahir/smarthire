@@ -4,6 +4,7 @@ from smarthire_common.config import BaseServiceSettings
 class Settings(BaseServiceSettings):
     service_name: str = "semantic_index"
     port: int = 8009
+    activity_task_queue: str = "semantic-tq"  # design v3.0: where this service runs its activities
     qdrant_url: str = "http://localhost:6333"  # http://qdrant:6333 in Compose
     redis_url: str = "redis://localhost:6379/0"  # the token denylist (redis://redis:6379/0 in Compose)
     candidate_url: str = "http://candidate:8004"  # internal API: the text of a parsed resume

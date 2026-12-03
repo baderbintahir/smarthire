@@ -19,7 +19,7 @@ def mongo_url():
 def settings(mongo_url):
     from app.config import Settings
 
-    return Settings(mongo_url=mongo_url, mongo_database="enrichment_test", _env_file=None)
+    return Settings(mongo_url=mongo_url, mongo_database="enrichment_test", temporal_enabled=False, _env_file=None)
 
 
 async def _drop(mongo_url):
@@ -44,19 +44,12 @@ async def mongo(settings):
     await close_mongo()
 
 
-@pytest.fixture(scope="session")
-def service_tokens():
-    from smarthire_common import testing
-
-    return testing.ServiceTokenFactory()  # the orchestrator's tokens for /internal/*
-
-
 @pytest.fixture
-def client(settings, service_tokens):
+def client(settings):
     from fastapi.testclient import TestClient
 
     from app.main import create_app
 
     testing.run(_drop(settings.mongo_url))
-    with TestClient(create_app(settings, service_key_provider=service_tokens.key_provider)) as c:
+    with TestClient(create_app(settings)) as c:
         yield c

@@ -50,11 +50,6 @@ def tokens():
     return testing.TokenFactory()  # users' tokens (Identity's role)
 
 
-@pytest.fixture(scope="session")
-def service_tokens():
-    return testing.ServiceTokenFactory()  # the orchestrator's tokens for /internal/*
-
-
 @pytest.fixture
 def embedder():
     from app.services.embedding import HashEmbedder, init_embedder
@@ -65,7 +60,7 @@ def embedder():
 
 
 @pytest.fixture
-def make_client(qdrant, qdrant_url, redis_url, tokens, service_tokens):
+def make_client(qdrant, qdrant_url, redis_url, tokens):
     """The whole service on an empty Qdrant, with a hash embedder and FAKE peer services (a handler function)."""
     from fastapi.testclient import TestClient
 
@@ -76,8 +71,7 @@ def make_client(qdrant, qdrant_url, redis_url, tokens, service_tokens):
     def build(handler=lambda request: httpx.Response(404)):
         testing.run(testing.flush_redis(redis_url))
         settings = Settings(qdrant_url=qdrant_url, redis_url=redis_url, candidate_url="http://candidate",
-                            application_url="http://application", _env_file=None)
-        return TestClient(create_app(settings, key_provider=tokens.key_provider,
-                                     service_key_provider=service_tokens.key_provider, embedder=HashEmbedder(),
+                            application_url="http://application", temporal_enabled=False, _env_file=None)
+        return TestClient(create_app(settings, key_provider=tokens.key_provider, embedder=HashEmbedder(),
                                      transport=httpx.MockTransport(handler)))
     return build
