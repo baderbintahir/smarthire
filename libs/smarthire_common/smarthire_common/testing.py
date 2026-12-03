@@ -32,16 +32,28 @@ def _schema_setup_sql(service: str, password: str) -> str:
     """
 
 
+# Design v3.0: Compose's Postgres image (infra/postgres/Dockerfile) = postgres:16 + TimescaleDB. Build it first:
+# `docker compose build postgres` (Analytics' tests use it; other services keep the plain image)
+TIMESCALE_IMAGE = "smarthire-postgres:16-timescale"
+EXTENSIONS_SQL = Path(__file__).resolve().parents[3] / "infra" / "postgres" / "extensions.sql"
+
+
 @contextmanager
-def service_postgres(service: str) -> Iterator[str]:
-    """Starts Postgres with the service's user + schema. Yields the asyncpg URL for that user."""
+def service_postgres(service: str, *, timescale: bool = False) -> Iterator[str]:
+    """Starts Postgres with the service's user + schema. Yields the asyncpg URL for that user.
+    timescale=True: the TimescaleDB image, preloaded and set up exactly like Compose (extensions.sql)."""
     from testcontainers.community.postgres import PostgresContainer
 
     password = f"{service}-test-password"
-    with PostgresContainer(POSTGRES_IMAGE, driver=None) as pg:
+    container = PostgresContainer(TIMESCALE_IMAGE if timescale else POSTGRES_IMAGE, driver=None)
+    if timescale:
+        container = container.with_command("postgres -c shared_preload_libraries=timescaledb")
+    with container as pg:
+        setup = _schema_setup_sql(service, password)
+        if timescale:
+            setup += EXTENSIONS_SQL.read_text()
         result = pg.exec(
-            ["psql", "-v", "ON_ERROR_STOP=1", "-U", pg.username, "-d", pg.dbname,
-             "-c", _schema_setup_sql(service, password)]
+            ["psql", "-v", "ON_ERROR_STOP=1", "-U", pg.username, "-d", pg.dbname, "-c", setup]
         )
         assert result.exit_code == 0, result.output
         host, port = pg.get_container_host_ip(), pg.get_exposed_port(5432)

@@ -1,5 +1,5 @@
-"""Phase 12 + design v2.0: facts -> projections -> metrics, on real Postgres. Workflows record facts through
-POST /internal/facts; every fact goes through is_new_fact_recorded, which stores it once and applies it once."""
+"""Design v3.0 (Review 2): Kafka events -> facts (a TimescaleDB hypertable) -> every metric computed from the
+facts, on real TimescaleDB. Each event goes through facts.record, exactly as the Kafka consumer calls it."""
 
 import uuid
 from datetime import UTC, date, datetime, timedelta
@@ -7,23 +7,24 @@ from datetime import UTC, date, datetime, timedelta
 import pytest
 from alembic import command
 from smarthire_common import db
+from smarthire_common.events import EventEnvelope
 
+from app.events.handlers import HANDLERS, TOPICS
 from app.services import facts as facts_service
 from app.services import metrics
 
 TODAY = date(2026, 11, 3)
 
 
-def event(kind: str, data: dict, at: datetime | None = None) -> dict:
-    """A fact as a workflow records it; its id is fixed here, so feeding it twice tests the duplicate guard."""
-    return {"fact_id": f"test:{uuid.uuid4()}", "kind": kind, "data": data,
-            "occurred_at": at or datetime(2026, 11, 3, 10, tzinfo=UTC)}
+def event(kind: str, data: dict, at: datetime | None = None) -> EventEnvelope:
+    """An event as it arrives from Kafka; its id is fixed here, so feeding it twice tests the duplicate guard."""
+    return EventEnvelope(event_type=kind, producer="test", payload=data, occurred_at=at or datetime(2026, 11, 3, 10, tzinfo=UTC))
 
 
-async def feed(*facts):
-    for fact in facts:
+async def feed(*events):
+    for e in events:
         async with db.session_scope() as s:
-            await facts_service.is_new_fact_recorded(s, **fact)
+            await facts_service.record(s, e)
 
 
 async def numbers() -> dict:
@@ -87,6 +88,9 @@ async def test_all_metrics_from_a_small_story(database):
         decided(apps[1], "REJECTED", day2 + timedelta(days=1)),
         event("JobPublishFailed", {"job_id": job_b, "recruiter_id": str(uuid.uuid4()), "version": 2, "reason": "x"}),
         event("SystemFailure", {"source": "candidate", "kind": "DEAD_LETTER"}),
+        # Design v3.0: failures the assignment lists that weren't counted before (notifications, indexing)
+        event("SystemFailure", {"source": "notification", "kind": "WORKFLOW_FAILED", "detail": "email x"}),
+        event("SystemFailure", {"source": "semantic_index", "kind": "WORKFLOW_FAILED", "detail": "resume y"}),
     )
     m = await numbers()
     assert (m["total_candidates"], m["total_recruiters"], m["total_jobs_published"]) == (2, 1, 2)  # first versions only
@@ -95,7 +99,9 @@ async def test_all_metrics_from_a_small_story(database):
     assert m["average_days_to_hire"] == 4.0
     assert m["most_applied_jobs"][0] == {"job_id": job_a, "title": "Senior Backend Engineer", "applications": 2}
     assert m["average_applications_per_candidate"] == 1.5
-    assert m["failures_last_30_days"] == {"total": 2, "by_source": {"candidate": 1, "job_publishing_workflow": 1}}
+    assert m["total_applications"] == 3
+    assert m["failures_last_30_days"] == {"total": 4, "by_source": {"candidate": 1, "job_publishing_workflow": 1,
+                                                                    "notification": 1, "semantic_index": 1}}
 
 
 async def test_replayed_events_change_nothing(database):
@@ -103,7 +109,7 @@ async def test_replayed_events_change_nothing(database):
               submitted(str(uuid.uuid4()), str(uuid.uuid4()), str(uuid.uuid4()))]
     await feed(*events)
     before = await numbers()
-    await feed(*events)  # recorded again (a retried step)
+    await feed(*events)  # delivered again (Kafka is at-least-once)
     assert await numbers() == before
 
 
@@ -119,10 +125,12 @@ async def test_totals_count_role_holders_through_grant_revoke_and_replay(databas
         event("RoleGranted", {"user_id": ana, "role": "ADMIN", "granted_by": rita}),  # admins aren't counted
         event("RoleRevoked", {"user_id": rita, "role": "CANDIDATE", "revoked_by": rita}),
     ]
+    for minute, e in enumerate(story):  # each change after the previous one: the LAST change per role decides
+        e.occurred_at = datetime(2026, 11, 3, 10, minute, tzinfo=UTC)
     await feed(*story)
     m = await numbers()
     assert (m["total_candidates"], m["total_recruiters"]) == (1, 3)  # ana | rita, old, ana
-    await feed(*story)  # recorded again: the fact ids skip every one
+    await feed(*story)  # delivered again: the event ids skip every one
     assert await numbers() == m
 
 
@@ -133,7 +141,7 @@ async def test_revoking_a_role_never_counted_stays_at_zero(database):
 
 
 async def test_application_before_its_job_ready_still_counts_once(database):
-    """Different topics have no order between them: JobReady may be processed after an application."""
+    """Different topics have no order between them: JobReady may be stored after an application."""
     job_id = str(uuid.uuid4())
     await feed(submitted(str(uuid.uuid4()), job_id, str(uuid.uuid4()), title=""), job_ready(job_id, "Late Title"))
     m = await numbers()
@@ -147,8 +155,22 @@ async def test_empty_read_model_has_no_ratios(database):
     assert m["average_applications_per_candidate"] is None and m["total_candidates"] == 0
 
 
-def test_interview_stage_detection():
-    assert facts_service.is_interview_stage("Technical Interview") and not facts_service.is_interview_stage("Offer")
+async def test_ai_assistant_usage_from_the_assignment(database):
+    """Part B: "Count of recruiter queries, candidate queries, summaries generated"."""
+    def asked(role, intent):
+        return event("AssistantQueryCompleted", {"user_id": str(uuid.uuid4()), "role": role, "intent": intent,
+                                                 "tokens_in": 10, "tokens_out": 20, "latency_ms": 900})
+    await feed(asked("RECRUITER", "shortlist"), asked("RECRUITER", "summarize_resume"), asked("CANDIDATE", "fit_check"))
+    usage = (await numbers())["ai_assistant_usage_last_30_days"]
+    assert (usage["recruiter_queries"], usage["candidate_queries"], usage["summaries_generated"]) == (2, 1, 1)
+    assert usage["by_intent"] == {"shortlist": 1, "summarize_resume": 1, "fit_check": 1}
+
+
+def test_the_consumer_handles_every_fact_event_on_its_topics():
+    from smarthire_common.event_catalog import EVENT_TOPICS
+
+    assert set(HANDLERS) == set(facts_service.FACT_FIELDS)
+    assert {EVENT_TOPICS[kind] for kind in HANDLERS} == set(TOPICS)
 
 
 # ---------------------------------------------------------------- the API
@@ -174,61 +196,36 @@ def test_metrics_api_is_for_recruiters_and_admins_and_cached(client, tokens, red
     assert client.get("/analytics/metrics", headers=tokens.headers(role="ADMIN")).json() == body
 
 
-# ---------------------------------------------------------------- facts (design v2.0)
+# ---------------------------------------------------------------- facts
 
 
-async def record(kind: str, data: dict, *, fact_id: str | None = None, at: datetime | None = None) -> bool:
-    from app.services import facts
-
+async def test_an_event_delivered_twice_is_stored_once(database):
+    e = event("UserRegistered", {"user_id": str(uuid.uuid4()), "role": "CANDIDATE", "roles": ["CANDIDATE"]})
     async with db.session_scope() as s:
-        return await facts.is_new_fact_recorded(s, fact_id=fact_id or str(uuid.uuid4()), kind=kind,
-                                       occurred_at=at or datetime(2026, 11, 3, 10, tzinfo=UTC), data=data)
-
-
-async def test_a_fact_recorded_twice_counts_once(database):
-    data = {"user_id": str(uuid.uuid4()), "role": "CANDIDATE", "roles": ["CANDIDATE"]}
-    assert await record("UserRegistered", data, fact_id="register-abc:UserRegistered") is True
-    assert await record("UserRegistered", data, fact_id="register-abc:UserRegistered") is False  # a retried step
+        assert await facts_service.record(s, e) is True
+    async with db.session_scope() as s:
+        assert await facts_service.record(s, e) is False
     assert (await numbers())["total_candidates"] == 1
 
 
 async def test_facts_keep_only_what_the_metrics_need(database):
     from sqlalchemy import text
 
-    await record("JobReady", {"job_id": str(uuid.uuid4()), "title": "SRE", "version": 1, "description": "long text",
-                              "recruiter_id": str(uuid.uuid4())}, fact_id="publish-1:JobReady")
+    e = job_ready(str(uuid.uuid4()), "SRE", 1)
+    e.payload["description"] = "long text"
+    await feed(e)
     async with db.session_scope() as s:
-        data = (await s.execute(text("SELECT data FROM facts WHERE fact_id = 'publish-1:JobReady'"))).scalar_one()
+        data = (await s.execute(text("SELECT data FROM facts WHERE fact_id = :id"), {"id": str(e.event_id)})).scalar_one()
     assert set(data) == {"job_id", "title", "version"}
 
 
-async def test_rebuild_from_facts_gives_identical_numbers(database):
-    from app.services import facts
+async def test_facts_is_a_hypertable_with_three_continuous_aggregates(database):
+    from sqlalchemy import text
 
-    job = str(uuid.uuid4())
-    await feed(event("UserRegistered", {"user_id": str(uuid.uuid4()), "role": "RECRUITER"}), job_ready(job))
-    await record("ApplicationSubmitted", {"application_id": str(uuid.uuid4()), "job_id": job,
-                                          "candidate_id": str(uuid.uuid4()), "job_title": "Backend Engineer"})
-    await record("ApplicationDecisionMade", {"application_id": str(uuid.uuid4()), "decision": "HIRED"})
-    before = await numbers()
     async with db.session_scope() as s:
-        assert await facts.rebuild(s) == 4  # every fact, whichever path recorded it, in one log
-    assert await numbers() == before
-
-
-def test_internal_facts_endpoint(client, service_tokens, tokens):
-    body = {"fact_id": "application-j-c:ApplicationSubmitted", "kind": "ApplicationSubmitted",
-            "occurred_at": "2026-11-25T10:00:00Z",
-            "data": {"application_id": str(uuid.uuid4()), "job_id": str(uuid.uuid4()),
-                     "candidate_id": str(uuid.uuid4()), "job_title": "SRE"}}
-    assert client.post("/internal/facts", json=body, headers={"Idempotency-Key": "k"}).status_code == 401
-    user_token = {**tokens.headers(role="ADMIN"), "Idempotency-Key": "k"}
-    assert client.post("/internal/facts", json=body, headers=user_token).status_code == 401  # users can't
-    first = client.post("/internal/facts", json=body, headers=service_tokens.headers())
-    assert first.status_code == 200 and first.json() == {"recorded": True}
-    again = client.post("/internal/facts", json=body, headers=service_tokens.headers())
-    assert again.json() == {"recorded": False}  # a retried step: stored once
-    unknown = client.post("/internal/facts", json={**body, "kind": "Nope"}, headers=service_tokens.headers())
-    assert unknown.status_code == 422 and unknown.json()["error"]["code"] == "UNKNOWN_FACT_KIND"
-    metrics_body = client.get("/analytics/metrics", headers=tokens.headers(role="ADMIN")).json()
-    assert metrics_body["total_applications"] == 1
+        hypertables = (await s.execute(text("SELECT hypertable_name FROM timescaledb_information.hypertables"
+                                            " WHERE hypertable_schema = 'analytics'"))).scalars().all()
+        views = (await s.execute(text("SELECT view_name FROM timescaledb_information.continuous_aggregates"
+                                      " WHERE view_schema = 'analytics' ORDER BY view_name"))).scalars().all()
+    assert hypertables == ["facts"]
+    assert views == ["ai_usage_daily", "applications_daily", "failures_daily"]

@@ -11,16 +11,16 @@ from smarthire_common.metrics import setup_metrics
 from smarthire_common.middleware import RequestIdMiddleware
 from smarthire_common.redis import close_redis, init_redis, redis_ping_check
 from smarthire_common.retention import start_retention
-from smarthire_common.service_auth import close_service_auth, init_service_auth
+from smarthire_common.kafka import start_consumer
 from smarthire_common.telemetry import flush_tracing, setup_tracing
 
 from app import maintenance
-from app.api import internal, metrics
+from app.api import metrics
 from app.config import Settings
+from app.events.handlers import HANDLERS, TOPICS
 
 
-def create_app(settings: Settings | None = None, *, key_provider: KeyProvider | None = None,
-               service_key_provider: KeyProvider | None = None) -> FastAPI:
+def create_app(settings: Settings | None = None, *, key_provider: KeyProvider | None = None) -> FastAPI:
     settings = settings or Settings()
     setup_logging(settings.service_name, settings.log_level)
 
@@ -30,16 +30,15 @@ def create_app(settings: Settings | None = None, *, key_provider: KeyProvider | 
         init_redis(settings.redis_url)  # token denylist + metrics cache
         init_auth(key_provider or JWKSClient(settings.jwks_url), issuer=settings.jwt_issuer,
                   audience=settings.jwt_audience)
-        # Internal endpoints accept only the orchestrator's service tokens (design v2.1)
-        init_service_auth(service_key_provider or JWKSClient(settings.orchestrator_jwks_url))
         register_readiness_check("database", db_ping_check)
         register_readiness_check("redis", redis_ping_check)
-        # The read model is fed ONLY by facts (CQRS): the orchestrator's workflows record them through
-        # POST /internal/facts, and is_new_fact_recorded is the one writer of the projections
+        # Design v3.0: the facts come from Kafka (consumer group `analytics`); every metric is computed from
+        # them on request. Kafka is NOT a readiness check: the metrics API keeps answering while it is down
         tasks = start_retention(maintenance.JOBS)  # E.14 clean-up, daily (Step 14.3b)
+        if settings.kafka_enabled:
+            tasks.append(start_consumer(settings, name="analytics", topics=TOPICS, handlers=HANDLERS))
         yield
         await stop_tasks(*tasks)
-        await close_service_auth()
         await close_auth()
         await close_redis()
         await close_db()
@@ -53,5 +52,4 @@ def create_app(settings: Settings | None = None, *, key_provider: KeyProvider | 
     app.include_router(health_router)
     setup_metrics(app)  # GET /metrics + request count/latency
     app.include_router(metrics.router)
-    app.include_router(internal.router)
     return app

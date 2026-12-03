@@ -1,17 +1,16 @@
-"""Retention jobs for Analytics (Step 14.3b, Appendix E.14): none. processed_events is gone (design v2.0), and
-`facts` is kept forever on purpose: it is the history every rebuild replays. Kept so every service has the
-same entry point.
+"""Retention jobs for Analytics (Step 14.3b, Appendix E.14): processed_events older than 30 days (design v3.0).
+`facts` is kept forever on purpose: every metric is computed from it.
 
 Run them all now (instead of waiting for the schedule): `docker compose exec analytics python -m app.maintenance`."""
 
 import asyncio
 
 from smarthire_common.db import close_db, init_db
-from smarthire_common.retention import run_all
+from smarthire_common.retention import processed_events_job, run_all
 
 from app.config import Settings
 
-JOBS: list = []
+JOBS = [processed_events_job()]
 
 
 async def _main() -> None:
