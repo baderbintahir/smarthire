@@ -15,7 +15,7 @@ for _name, _value in {"DATABASE_URL": "postgresql+asyncpg://unused@localhost/unu
     os.environ.setdefault(_name, _value)
 
 SERVICE_DIR = Path(__file__).resolve().parents[1]
-TABLES = ["candidates", "resumes"]
+TABLES = ["candidates", "resumes", "outbox"]
 BUCKET = "resumes"
 # Same image as docker-compose.yml. Testcontainers' default (minio/minio) is no longer published.
 MINIO_IMAGE = "pgsty/minio:RELEASE.2026-08-04T00-00-00Z"
@@ -84,11 +84,6 @@ def tokens():
     return testing.TokenFactory()
 
 
-@pytest.fixture(scope="session")
-def service_tokens():
-    return testing.ServiceTokenFactory()  # the orchestrator's tokens for /internal/*
-
-
 @pytest.fixture
 def settings(migrated, database_url, redis_url, minio):
     from app.config import Settings
@@ -99,18 +94,32 @@ def settings(migrated, database_url, redis_url, minio):
         s3_endpoint=minio[0],
         s3_access_key=S3_ACCESS_KEY,
         s3_secret_key=S3_SECRET_KEY,
+        temporal_enabled=False,  # workflows are faked; events stay in the outbox table
+        kafka_enabled=False,
         _env_file=None,
     )
 
 
 @pytest.fixture
-def orchestrator(service_tokens):
-    # The commit step of "upload-resume", exactly as the orchestrator's ResumeProcessingWorkflow calls it
-    return testing.FakeOrchestrator(service_tokens, {"upload-resume": lambda i: ("POST", "/internal/resumes", i["resume"])})
+def activities(settings):
+    from app.workflows.activities import CandidateActivities
+
+    return CandidateActivities(settings)
 
 
 @pytest.fixture
-def client(settings, database_url, redis_url, minio, tokens, service_tokens, orchestrator):
+def workflows(activities):
+    # The commit of ResumeProcessingWorkflow, exactly as the orchestrator calls it: our register_resume activity
+    return testing.FakeWorkflows({"ResumeProcessingWorkflow": lambda i: activities.register_resume(i["resume"])})
+
+
+def run_step(client, activity, *args):
+    """Run one of our activities in the app's event loop (where its DB engine lives), as a worker would."""
+    return client.portal.call(activity, *args)
+
+
+@pytest.fixture
+def client(settings, database_url, redis_url, minio, tokens, workflows):
     from fastapi.testclient import TestClient
 
     from app.main import create_app
@@ -120,8 +129,6 @@ def client(settings, database_url, redis_url, minio, tokens, service_tokens, orc
     _, s3 = minio
     for obj in list(s3.list_objects(BUCKET, recursive=True)):
         s3.remove_object(BUCKET, obj.object_name)
-    app = create_app(settings, key_provider=tokens.key_provider, service_key_provider=service_tokens.key_provider,
-                     orchestrator=orchestrator)
-    orchestrator.bind(app)
+    app = create_app(settings, key_provider=tokens.key_provider, workflows=workflows)
     with TestClient(app) as c:
         yield c

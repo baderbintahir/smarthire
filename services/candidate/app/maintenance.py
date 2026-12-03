@@ -1,16 +1,15 @@
-"""Retention jobs for the Candidate service (Step 14.3b, Appendix E.14): none since design v2.0 (no outbox,
-no processed_events). Kept so every service has the same entry point.
+"""Retention jobs for the Candidate service (Step 14.3b, Appendix E.14): published outbox rows (design v3.0).
 
 Run them all now (instead of waiting for the schedule): `docker compose exec candidate python -m app.maintenance`."""
 
 import asyncio
 
 from smarthire_common.db import close_db, init_db
-from smarthire_common.retention import run_all
+from smarthire_common.retention import outbox_job, run_all
 
 from app.config import Settings
 
-JOBS: list = []
+JOBS = [outbox_job()]  # published outbox rows (design v3.0)
 
 
 async def _main() -> None:

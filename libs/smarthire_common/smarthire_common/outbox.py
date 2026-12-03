@@ -80,6 +80,17 @@ async def add_outbox_event(session: AsyncSession, event: EventEnvelope, *, key: 
     )
 
 
+async def add_outbox_event_once(session: AsyncSession, event: EventEnvelope, *, key: str) -> bool:
+    """Like add_outbox_event, for an event whose id is FIXED (made from what it is about): a repeated
+    activity finds the first copy and adds nothing. False = it was already there. Two attempts racing
+    each other still store one copy: uq_outbox_event_id fails the second, which is then retried and finds it."""
+    exists = await session.execute(select(_outbox.c.id).where(_outbox.c.event_id == event.event_id))
+    if exists.first() is not None:
+        return False
+    await add_outbox_event(session, event, key=key)
+    return True
+
+
 class OutboxRelay:
     """Background task: every `interval` seconds, publish unpublished outbox rows to Kafka.
 

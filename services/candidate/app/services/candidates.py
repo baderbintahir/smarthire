@@ -7,6 +7,7 @@ import uuid
 from smarthire_common.auth import CurrentUser
 from smarthire_common.errors import ForbiddenError, StillProcessingError
 from smarthire_common.models import new_id
+from smarthire_common.workflow_ids import workflow_id
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.domain import resumes as resume_rules
@@ -19,8 +20,8 @@ from app.schemas.candidate import ProfileIn
 
 log = logging.getLogger(__name__)
 
-# Profiles are created by the orchestrator's RegistrationWorkflow (PUT /internal/candidates/{id}), a
-# moment after registration. Until that step has run, a candidate can create theirs with PUT
+# Profiles are created by RegistrationWorkflow's create_candidate_profile step (our activity), a moment
+# after registration. Until that step has run, a candidate can create theirs with PUT
 NO_PROFILE = "Create your profile first (PUT /candidates/me)"
 
 
@@ -63,10 +64,10 @@ async def list_resumes(session: AsyncSession, user: CurrentUser) -> list[Resume]
 
 
 async def upload_resume(
-    session: AsyncSession, orchestrator, user: CurrentUser, *, file_name: str | None, data: bytes, max_bytes: int
+    session: AsyncSession, workflows, user: CurrentUser, *, file_name: str | None, data: bytes, max_bytes: int
 ) -> dict:
-    """Design v2.1: the file goes to storage first, then the orchestrator's ResumeProcessingWorkflow
-    registers it (its commit step is register_resume below; we wait for it) and has it parsed."""
+    """Design v3.0: the file goes to storage first, then ResumeProcessingWorkflow (started by name) registers
+    it (its commit step is our register_resume activity; we wait for it) and has it parsed and indexed."""
     resume_rules.check_size(len(data), max_bytes)
     content_type = resume_rules.detect_content_type(data)  # from the bytes, not the client's header
     if await repo.get(session, user.user_id) is None:
@@ -81,17 +82,16 @@ async def upload_resume(
     resume = {"id": str(resume_id), "candidate_id": str(user.user_id), "object_key": key,
               "file_name": resume_rules.safe_file_name(file_name), "content_type": content_type, "size_bytes": len(data)}
     try:
-        return await orchestrator.run_action("upload-resume", key={"resume_id": str(resume_id)},
-                                             input={"resume": resume})
+        return await workflows.run("ResumeProcessingWorkflow", id=workflow_id("resume", resume_id), input={"resume": resume})
     except StillProcessingError:
         raise  # the workflow may still register it: the file must stay
     except BaseException:
-        await _delete_quietly(key)  # nothing was registered (orchestrator down, or a rule said no)
+        await _delete_quietly(key)  # nothing was registered (Temporal down, or a rule said no)
         raise
 
 
 async def register_resume(session: AsyncSession, resume: dict) -> Resume:
-    """The commit step (POST /internal/resumes). Same id again (a retried step): the existing row."""
+    """The commit step (register_resume activity). Same id again (a retried step): the existing row."""
     resume_id = uuid.UUID(resume["id"])
     existing = await repo.get_resume(session, resume_id)
     if existing is not None:

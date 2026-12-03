@@ -5,6 +5,7 @@ commit runs after the response is sent)."""
 import uuid
 
 from smarthire_common.auth import CurrentUser
+from smarthire_common.workflow_ids import workflow_id
 from smarthire_common.errors import ForbiddenError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -103,17 +104,18 @@ async def list_mine(session: AsyncSession, user: CurrentUser, *, status: str | N
 
 
 async def update_job(
-    session: AsyncSession, orchestrator, user: CurrentUser, job_id: uuid.UUID, data: JobUpdate
+    session: AsyncSession, workflows, user: CurrentUser, job_id: uuid.UUID, data: JobUpdate
 ) -> tuple[Job, list[JobStage]]:
     job = await _load_owned(session, job_id, user)
     new_status = rules.status_after_edit(job.status)  # READY -> PROCESSING: content must be re-processed
     stages = rules.normalize_stages(data.stages)
     if new_status == JobStatus.PROCESSING:
         # A published job: others (Application's replica, the structured job) must follow the edit, so it
-        # runs as JobPublishingWorkflow (design v2.1). Its commit step saves the edit (publishing.start_processing)
-        await session.rollback()  # hold no transaction while the orchestrator calls us back
-        await orchestrator.run_action(
-            "edit-ready-job", key={"job_id": str(job_id), "version": data.version},
+        # runs as JobPublishingWorkflow (started by name, design v3.0). Its commit step, our request_publish
+        # activity, saves the edit (publishing.start_processing)
+        await session.rollback()  # hold no connection while our own activity needs one from the same pool
+        await workflows.run(
+            "JobPublishingWorkflow", id=workflow_id("publish-job", job_id, data.version),
             input={"job_id": str(job_id), "expected_version": data.version,
                    "content": jsonable_content(data), "stages": stages})
         return await _with_stages(session, await jobs_repo.get(session, job_id))
@@ -128,18 +130,19 @@ async def update_job(
     return await _with_stages(session, job)
 
 
-async def publish_job(session: AsyncSession, orchestrator, user: CurrentUser, job_id: uuid.UUID) -> dict:
-    """DRAFT/FAILED -> PROCESSING as the first step of JobPublishingWorkflow (design v2.1), which then
+async def publish_job(session: AsyncSession, workflows, user: CurrentUser, job_id: uuid.UUID) -> dict:
+    """DRAFT/FAILED -> PROCESSING as the first step of JobPublishingWorkflow (design v3.0), which then
     takes the job to READY (or FAILED). The caller gets 202 once PROCESSING is committed."""
     job = await _load_owned(session, job_id, user)
     rules.publish(job.status)  # friendly 409 without starting anything; checked again in the commit step
     version = job.version  # read before the rollback: it expires ORM objects (MissingGreenlet otherwise)
     await session.rollback()
-    return await orchestrator.run_action("publish-job", key={"job_id": str(job_id), "version": version},
-                                         input={"job_id": str(job_id), "expected_version": version})
+    # The id holds the version the client saw: a double click attaches, a later re-publish is a new workflow
+    return await workflows.run("JobPublishingWorkflow", id=workflow_id("publish-job", job_id, version),
+                               input={"job_id": str(job_id), "expected_version": version})
 
 
-async def close_job(session: AsyncSession, orchestrator, user: CurrentUser,
+async def close_job(session: AsyncSession, workflows, user: CurrentUser,
                     job_id: uuid.UUID) -> tuple[Job, list[JobStage]]:
     """READY -> CLOSED as the first step of JobClosingWorkflow, which then closes the job's open
     applications in Application and stops their workflows."""
@@ -147,13 +150,13 @@ async def close_job(session: AsyncSession, orchestrator, user: CurrentUser,
     rules.close(job.status)
     version = job.version  # read before the rollback (it expires ORM objects)
     await session.rollback()
-    await orchestrator.run_action("close-job", key={"job_id": str(job_id)},
-                                  input={"job_id": str(job_id), "expected_version": version})
+    await workflows.run("JobClosingWorkflow", id=workflow_id("close-job", job_id),  # CLOSED is final: once per job
+                        input={"job_id": str(job_id), "expected_version": version})
     return await _with_stages(session, await jobs_repo.get(session, job_id))
 
 
 def jsonable_content(data: JobIn) -> dict:
-    """_content as JSON (it travels through the orchestrator to our own commit step)."""
+    """_content as JSON (it travels through the workflow to our own commit step)."""
     content = _content(data)
     content["deadline"] = content["deadline"].isoformat() if content["deadline"] else None
     return content

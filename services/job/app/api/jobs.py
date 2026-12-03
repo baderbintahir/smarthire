@@ -68,18 +68,18 @@ async def update_job(
     job_id: uuid.UUID, body: JobUpdate, request: Request, user: CurrentUser = Depends(recruiter),
     session: AsyncSession = Depends(get_session),
 ):
-    return to_out(*await service.update_job(session, request.app.state.orchestrator, user, job_id, body))
+    return to_out(*await service.update_job(session, request.app.state.workflows, user, job_id, body))
 
 
 @router.post("/{job_id}/publish", status_code=status.HTTP_202_ACCEPTED, response_model=PublishAccepted)
 async def publish_job(job_id: uuid.UUID, request: Request, user: CurrentUser = Depends(recruiter),
                       session: AsyncSession = Depends(get_session)):
     # 202 Accepted: the work (enrichment, Phase 9) happens after we answer
-    job = await service.publish_job(session, request.app.state.orchestrator, user, job_id)
+    job = await service.publish_job(session, request.app.state.workflows, user, job_id)
     return PublishAccepted(id=job["job_id"], status=job["status"])
 
 
 @router.post("/{job_id}/close", response_model=JobOut)
 async def close_job(job_id: uuid.UUID, request: Request, user: CurrentUser = Depends(recruiter),
                     session: AsyncSession = Depends(get_session)):
-    return to_out(*await service.close_job(session, request.app.state.orchestrator, user, job_id))
+    return to_out(*await service.close_job(session, request.app.state.workflows, user, job_id))

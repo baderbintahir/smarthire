@@ -58,7 +58,7 @@ async def upload_resume(
     max_bytes = request.app.state.settings.max_resume_bytes
     data = await file.read(max_bytes + 1)  # one byte over the limit is enough to know it's too big
     # Design v2.1: ResumeProcessingWorkflow registers it (we wait for that) and then parses it
-    return await service.upload_resume(session, request.app.state.orchestrator, user, file_name=file.filename,
+    return await service.upload_resume(session, request.app.state.workflows, user, file_name=file.filename,
                                        data=data, max_bytes=max_bytes)
 
 

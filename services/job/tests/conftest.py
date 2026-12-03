@@ -48,39 +48,40 @@ def tokens():
     return testing.TokenFactory()
 
 
-@pytest.fixture(scope="session")
-def service_tokens():
-    return testing.ServiceTokenFactory()  # the orchestrator's tokens for /internal/*
+@pytest.fixture
+def activities():
+    from app.workflows.activities import JobActivities
 
-
-# The commit step of each action, exactly as the orchestrator's workflows call it (design v2.1)
-COMMITS = {
-    "publish-job": lambda i: ("POST", f"/internal/jobs/{i['job_id']}/processing",
-                              {"expected_version": i["expected_version"]}),
-    "edit-ready-job": lambda i: ("POST", f"/internal/jobs/{i['job_id']}/processing",
-                                 {"expected_version": i["expected_version"], "content": i["content"],
-                                  "stages": i["stages"]}),
-    "close-job": lambda i: ("POST", f"/internal/jobs/{i['job_id']}/close", {"expected_version": i["expected_version"]}),
-}
+    return JobActivities()
 
 
 @pytest.fixture
-def orchestrator(service_tokens):
-    return testing.FakeOrchestrator(service_tokens, COMMITS)
+def workflows(activities):
+    """Each workflow's commit = our own activity, exactly as the orchestrator calls it (design v3.0)."""
+    return testing.FakeWorkflows({
+        # publish (no content) and the edit of a READY job share the workflow and its commit step
+        "JobPublishingWorkflow": lambda i: activities.request_publish(i["job_id"], i["expected_version"],
+                                                                      i.get("content"), i.get("stages")),
+        "JobClosingWorkflow": lambda i: activities.close_job(i["job_id"], i["expected_version"]),
+    })
+
+
+def run_step(client, activity, *args):
+    """Run one of our activities in the app's event loop (where its DB engine lives), as a worker would."""
+    return client.portal.call(activity, *args)
 
 
 @pytest.fixture
-def client(migrated, database_url, redis_url, tokens, service_tokens, orchestrator):
+def client(migrated, database_url, redis_url, tokens, workflows):
     from fastapi.testclient import TestClient
 
     from app.config import Settings
     from app.main import create_app
 
-    testing.run(testing.truncate(database_url, ["jobs", "job_stages"]))
+    testing.run(testing.truncate(database_url, ["jobs", "job_stages", "outbox"]))
     testing.run(testing.flush_redis(redis_url))
-    settings = Settings(database_url=database_url, redis_url=redis_url, _env_file=None)
-    app = create_app(settings, key_provider=tokens.key_provider, service_key_provider=service_tokens.key_provider,
-                     orchestrator=orchestrator)
-    orchestrator.bind(app)
+    settings = Settings(database_url=database_url, redis_url=redis_url, temporal_enabled=False, kafka_enabled=False,
+                        _env_file=None)
+    app = create_app(settings, key_provider=tokens.key_provider, workflows=workflows)
     with TestClient(app) as c:
         yield c

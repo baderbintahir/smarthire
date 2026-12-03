@@ -1,6 +1,6 @@
-"""Job's workflow steps (design v2.1): called by the orchestrator's JobPublishingWorkflow and
-JobClosingWorkflow through /internal/jobs/*. Each is one transaction and safe to run twice (Temporal
-repeats a step after a timeout): "already done" answers like the first time.
+"""Job's workflow steps (design v3.0): our activities (app/workflows/activities.py) for the orchestrator's
+JobPublishingWorkflow and JobClosingWorkflow. Each is one transaction and safe to run twice (Temporal
+repeats a step after a timeout): "already done" answers like the first time and writes no second event.
 
 Every status change bumps the version, so a version tells exactly which change a step is about:
     start_processing(v)   DRAFT/FAILED (publish) or READY (edit) at v  ->  PROCESSING at v+1
@@ -10,6 +10,8 @@ Every status change bumps the version, so a version tells exactly which change a
 import uuid
 from datetime import datetime
 
+from smarthire_common.events import new_event
+from smarthire_common.outbox import add_outbox_event
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.domain import job as rules
@@ -60,9 +62,22 @@ async def start_processing(session: AsyncSession, job_id: uuid.UUID, expected_ve
     return await workflow_view(session, job)
 
 
-async def finish_publishing(session: AsyncSession, job_id: uuid.UUID, version: int, status: str) -> dict:
-    """mark_ready / mark_failed: PROCESSING -> READY or FAILED, only for the version this workflow made."""
+async def finish_publishing(session: AsyncSession, job_id: uuid.UUID, version: int, status: str, *,
+                            reason: str | None = None) -> dict:
+    """mark_ready / mark_failed: PROCESSING -> READY or FAILED, only for the version this workflow made.
+    The change and its event (JobReady: the full snapshot; JobPublishFailed: with the reason) commit together;
+    Notification emails the recruiter from the event, Analytics counts it."""
     if await jobs_repo.is_publishing_finished(session, job_id, version, status):
+        job = await _get_job_or_raise(session, job_id)
+        await session.refresh(job)
+        if status == JobStatus.READY:
+            stages = (await jobs_repo.stages_for(session, [job.id]))[job.id]
+            event = new_event("JobReady", producer="job", payload=snapshot(job, stages))
+        else:
+            event = new_event("JobPublishFailed", producer="job", payload={
+                "job_id": str(job.id), "recruiter_id": str(job.recruiter_id), "version": job.version,
+                "reason": reason or "publishing failed"})
+        await add_outbox_event(session, event, key=str(job_id))  # key = job: one job's events stay in order
         await session.commit()
     job = await _get_job_or_raise(session, job_id)
     await session.refresh(job)

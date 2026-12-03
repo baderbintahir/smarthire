@@ -5,8 +5,12 @@ import uuid
 
 import pytest
 from smarthire_common import testing
+from smarthire_common.workflow_ids import workflow_id
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import create_async_engine
+from temporalio.exceptions import ApplicationError
+
+from tests.conftest import run_step
 
 
 def job_body(**overrides) -> dict:
@@ -49,6 +53,17 @@ def force_status(database_url: str, job_id: str, status: str) -> None:
         await engine.dispose()
 
     testing.run(go())
+
+
+def db_rows(database_url: str, sql: str) -> list[dict]:
+    async def go():
+        engine = create_async_engine(database_url)
+        async with engine.connect() as conn:
+            rows = [dict(r._mapping) for r in await conn.execute(text(sql))]
+        await engine.dispose()
+        return rows
+
+    return testing.run(go())
 
 
 # ---------- create ----------
@@ -208,63 +223,76 @@ def test_ready_checks_database_and_redis(client):
     assert client.get("/health/ready").json()["checks"] == {"database": "ok", "redis": "ok"}
 
 
-# ---------- design v2.1: publishing, re-publishing and closing run through the orchestrator ----------
+# ---------- design v3.0: publishing, re-publishing and closing are workflows started by name ----------
 
 
-def test_a_draft_edit_is_a_plain_write(client, recruiter, orchestrator):
+def test_a_draft_edit_is_a_plain_write(client, recruiter, workflows):
     job = create(client, recruiter[1])
     r = client.put(f"/jobs/{job['id']}", json=job_body(title="Senior Backend Engineer", version=1), headers=recruiter[1])
     assert r.status_code == 200 and r.json()["version"] == 2
-    assert orchestrator.actions == []  # drafts are private: nobody else reacts, no workflow
+    assert workflows.runs == []  # drafts are private: nobody else reacts, no workflow
 
 
-def test_publish_runs_the_publish_job_action(client, recruiter, orchestrator):
+def test_publish_starts_the_publishing_workflow(client, recruiter, workflows):
     job = create(client, recruiter[1])
     r = client.post(f"/jobs/{job['id']}/publish", headers=recruiter[1])
     assert r.status_code == 202 and r.json() == {"id": job["id"], "status": "PROCESSING"}
-    [(action, key, payload)] = orchestrator.actions
-    assert action == "publish-job" and key == {"job_id": job["id"], "version": 1}
+    [(name, wid, payload)] = workflows.runs
+    assert name == "JobPublishingWorkflow" and wid == workflow_id("publish-job", job["id"], 1)
     assert payload == {"job_id": job["id"], "expected_version": 1}
     assert client.get(f"/jobs/{job['id']}", headers=recruiter[1]).json()["version"] == 2  # PROCESSING bumped it
 
 
-def test_editing_a_ready_job_runs_edit_ready_job(client, recruiter, orchestrator, database_url):
+def test_editing_a_ready_job_publishes_it_again(client, recruiter, workflows, database_url):
     job = create(client, recruiter[1])
     force_status(database_url, job["id"], "READY")
     r = client.put(f"/jobs/{job['id']}", json=job_body(title="Changed title", version=1), headers=recruiter[1])
     assert r.status_code == 200
     assert (r.json()["status"], r.json()["title"], r.json()["version"]) == ("PROCESSING", "Changed title", 2)
-    [(action, key, _)] = orchestrator.actions
-    assert action == "edit-ready-job" and key == {"job_id": job["id"], "version": 1}
+    [(name, wid, payload)] = workflows.runs
+    assert name == "JobPublishingWorkflow" and wid == workflow_id("publish-job", job["id"], 1)
+    assert payload["content"]["title"] == "Changed title"
 
 
-def test_close_runs_close_job(client, recruiter, orchestrator, database_url):
+def test_close_starts_the_closing_workflow(client, recruiter, workflows, database_url):
     job = create(client, recruiter[1])
     force_status(database_url, job["id"], "READY")
     r = client.post(f"/jobs/{job['id']}/close", headers=recruiter[1])
     assert r.status_code == 200 and r.json()["status"] == "CLOSED"
-    assert [a for a, _, _ in orchestrator.actions] == ["close-job"]
+    assert workflows.runs == [("JobClosingWorkflow", workflow_id("close-job", job["id"]),
+                               {"job_id": job["id"], "expected_version": 1})]
 
 
-def test_orchestrator_down_means_503_and_no_change(client, recruiter, orchestrator):
+def test_temporal_down_means_503_and_no_change(client, recruiter, workflows):
     job = create(client, recruiter[1])
-    orchestrator.down = True
+    workflows.down = True
     r = client.post(f"/jobs/{job['id']}/publish", headers=recruiter[1])
     assert r.status_code == 503 and r.json()["error"]["code"] == "WORKFLOWS_UNAVAILABLE"
     assert client.get(f"/jobs/{job['id']}", headers=recruiter[1]).json()["status"] == "DRAFT"
 
 
-def test_publishing_steps_are_safe_to_repeat(client, recruiter, service_tokens):
+def test_publishing_steps_are_safe_to_repeat(client, recruiter, activities, database_url):
+    """Our activities answer a repeated step like the first time, and write each event once."""
     job = create(client, recruiter[1])
-    step = lambda path, body: client.post(f"/internal/jobs/{job['id']}/{path}", json=body,  # noqa: E731
-                                          headers=service_tokens.headers())
-    first = step("processing", {"expected_version": 1})
-    again = step("processing", {"expected_version": 1})  # a retried step
-    assert first.status_code == again.status_code == 200 and first.json() == again.json()
-    assert first.json()["status"] == "PROCESSING" and first.json()["description"]  # enrichment gets the text
-    ready = step("ready", {"version": 2})
-    assert ready.status_code == 200 and (ready.json()["status"], ready.json()["version"]) == ("READY", 3)
-    assert step("ready", {"version": 2}).json() == ready.json()  # repeated: same answer
-    stale = step("failed", {"version": 2})  # a run for a version that is no longer current
-    assert stale.status_code == 409 and stale.json()["error"]["code"] == "STALE_JOB_VERSION"
-    assert client.post(f"/internal/jobs/{job['id']}/ready", json={"version": 2}).status_code == 401
+    first = run_step(client, activities.request_publish, job["id"], 1, None, None)
+    assert run_step(client, activities.request_publish, job["id"], 1, None, None) == first  # a retried step
+    assert first["status"] == "PROCESSING" and first["description"]  # enrichment gets the text
+    ready = run_step(client, activities.mark_ready, job["id"], 2)
+    assert (ready["status"], ready["version"]) == ("READY", 3)
+    assert run_step(client, activities.mark_ready, job["id"], 2) == ready  # repeated: same answer
+    with pytest.raises(ApplicationError) as stale:  # a run for a version that is no longer current
+        run_step(client, activities.mark_failed, job["id"], 2, "enrichment failed")
+    assert stale.value.non_retryable and stale.value.details[0]["code"] == "STALE_JOB_VERSION"
+    events = db_rows(database_url, "SELECT event_type, payload->'payload' AS p FROM outbox")
+    assert [e["event_type"] for e in events] == ["JobReady"]  # one, although mark_ready ran twice
+    assert events[0]["p"]["status"] == "READY" and events[0]["p"]["recruiter_id"] == str(recruiter[0])
+
+
+def test_a_failed_publish_carries_the_reason(client, recruiter, activities, database_url):
+    job = create(client, recruiter[1])
+    run_step(client, activities.request_publish, job["id"], 1, None, None)
+    failed = run_step(client, activities.mark_failed, job["id"], 2, "build_structured_job failed: timeout")
+    assert failed["status"] == "FAILED"
+    [event] = db_rows(database_url, "SELECT event_type, payload->'payload' AS p FROM outbox")
+    assert event["event_type"] == "JobPublishFailed"
+    assert event["p"]["reason"] == "build_structured_job failed: timeout"  # the recruiter's email says why

@@ -25,9 +25,12 @@ class EventEnvelope(BaseModel):
     payload: dict[str, Any]
 
 
-def new_event(event_type: str, *, producer: str, payload: dict[str, Any]) -> EventEnvelope:
-    """Build an event. Unknown event types fail here, at the producer, not in some consumer later."""
+def new_event(event_type: str, *, producer: str, payload: dict[str, Any], event_id: uuid.UUID | None = None) -> EventEnvelope:
+    """Build an event. Unknown event types fail here, at the producer, not in some consumer later.
+    event_id: normally a fresh UUIDv7; pass a fixed one (e.g. uuid5 of what the event is about) when the same
+    fact may be reported twice and must be stored once (see outbox.add_outbox_event_once)."""
     topic_for(event_type)
     trace_context: dict[str, str] = {}
     propagate.inject(trace_context)  # the current span's context; stays {} outside a span / tracing off
-    return EventEnvelope(event_type=event_type, producer=producer, payload=payload, trace_context=trace_context)
+    extra = {"event_id": event_id} if event_id is not None else {}
+    return EventEnvelope(event_type=event_type, producer=producer, payload=payload, trace_context=trace_context, **extra)
