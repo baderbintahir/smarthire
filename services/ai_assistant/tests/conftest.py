@@ -1,5 +1,5 @@
 """Real MongoDB and Redis in throwaway containers; a FAKE model, FAKE peer services (httpx.MockTransport)
-and a fake orchestrator."""
+and a fake workflow starter."""
 
 import json
 import uuid
@@ -72,24 +72,6 @@ class FakeServices:
         return httpx.Response(404, json={"error": {"code": "NOT_FOUND", "message": "no"}})
 
 
-class FakeOrchestrator:
-    """rank-applicants runs its commit step against the app for real; usage facts are only recorded."""
-
-    def __init__(self, service_tokens) -> None:
-        self.tokens, self.app, self.actions, self.down = service_tokens, None, [], False
-
-    async def run_action(self, action: str, *, key: dict, input: dict) -> dict:
-        from smarthire_common.errors import WorkflowsUnavailableError
-        if self.down:
-            raise WorkflowsUnavailableError()
-        self.actions.append((action, key, input))
-        if action == "rank-applicants":
-            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=self.app), base_url="http://ai") as c:
-                return (await c.post("/internal/assistant-jobs", json=input["job"], headers=self.tokens.headers())).json()
-        return {"recorded": True}
-
-    async def aclose(self) -> None:
-        pass
 
 
 @pytest.fixture(scope="session")
@@ -111,19 +93,15 @@ def tokens():
     return testing.TokenFactory()
 
 
-@pytest.fixture(scope="session")
-def service_tokens():
-    return testing.ServiceTokenFactory()
-
-
 @pytest.fixture
-def make_client(mongo_url, redis_url, tokens, service_tokens):
+def make_client(mongo_url, redis_url, tokens):
     from fastapi.testclient import TestClient
     from pymongo import MongoClient
 
     from app.config import Settings
     from app.main import create_app
     from app.services.llm import FakeLLM
+    from app.workflows.activities import AssistantActivities
 
     def build(llm=None):
         MongoClient(mongo_url).drop_database("assistant_test")
@@ -132,13 +110,15 @@ def make_client(mongo_url, redis_url, tokens, service_tokens):
                             llm_provider="fake", job_url="http://job", enrichment_url="http://enrichment",
                             candidate_url="http://candidate", application_url="http://application",
                             scoring_url="http://scoring", semantic_url="http://semantic",
-                            ranking_batch_size=1, _env_file=None)
+                            ranking_batch_size=1, temporal_enabled=False, kafka_enabled=False, _env_file=None)
         llm = llm or FakeLLM()
-        services, orchestrator = FakeServices(tokens), FakeOrchestrator(service_tokens)
-        app = create_app(settings, key_provider=tokens.key_provider, service_key_provider=service_tokens.key_provider,
-                         llm=llm, orchestrator=orchestrator, transport=httpx.MockTransport(services))
-        orchestrator.app = app
+        services = FakeServices(tokens)
+        # The ranking workflow's commit = our own create_assistant_job activity (it needs the running app's state)
+        workflows = testing.FakeWorkflows({"AssistantRankingWorkflow": lambda i: client.steps.create_assistant_job(i["job"])})
+        app = create_app(settings, key_provider=tokens.key_provider, llm=llm, workflows=workflows,
+                         transport=httpx.MockTransport(services))
         client = TestClient(app)
-        client.llm, client.services, client.orchestrator = llm, services, orchestrator
+        client.llm, client.services, client.workflows = llm, services, workflows
+        client.steps = AssistantActivities(app.state)  # the workflow steps, called as a Temporal worker would
         return client
     return build

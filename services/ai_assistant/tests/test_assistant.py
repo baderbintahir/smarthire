@@ -1,6 +1,7 @@
 """The assistants end to end inside the service: streaming, data isolation, the degraded path, conversations,
 usage facts and the long ranking job."""
 
+from pymongo import MongoClient
 import json
 
 from tests.conftest import ALICE, APP_ALICE, APP_BOB, BOB, JOB, OTHER_RECRUITER, RECRUITER
@@ -29,8 +30,9 @@ def test_recruiter_shortlist_streams_with_their_applicants(make_client, tokens):
         assert answer_of(evs).startswith("[fake answer]")
         context = client.llm.calls[0]["system"]
         assert "Alice" in context and "Bob" in context and "Alice: Python APIs" in context
-        assert client.orchestrator.actions[-1][0] == "record-assistant-usage"  # the analytics fact
-        assert client.orchestrator.actions[-1][2]["role"] == "RECRUITER"
+        [usage] = MongoClient(client.app.state.settings.mongo_url)["assistant_test"]["outbox"].find().to_list()
+        assert usage["event_type"] == "AssistantQueryCompleted"  # for Analytics, via the Mongo outbox
+        assert usage["payload"]["payload"]["role"] == "RECRUITER" and usage["payload"]["payload"]["user_id"] == str(RECRUITER)
 
 
 def test_another_recruiter_gets_nothing_about_the_job(make_client, tokens):
@@ -98,7 +100,7 @@ def test_conversations_continue_and_are_private(make_client, tokens):
                            headers=bob).status_code == 404
 
 
-def test_long_ranking_job_runs_batch_by_batch(make_client, tokens, service_tokens):
+def test_long_ranking_job_runs_batch_by_batch(make_client, tokens):
     with make_client() as client:
         rec = tokens.headers(role="RECRUITER", user_id=RECRUITER)
         r = client.post("/assistant/jobs", json={"kind": "rank_applicants", "job_id": JOB}, headers=rec)
@@ -106,9 +108,9 @@ def test_long_ranking_job_runs_batch_by_batch(make_client, tokens, service_token
         job_id = r.json()["id"]
         assert client.get(f"/assistant/jobs/{job_id}", headers=rec).json()["progress"] == {"done": 0, "total": 2}
         # What AssistantRankingWorkflow does: one step per batch (batch size 1 here), then finish
-        for n, key in enumerate(("b0", "b1", "b1")):  # the last one is a repeated step: no change
-            client.post(f"/internal/assistant-jobs/{job_id}/batches/{min(n, 1)}", headers=service_tokens.headers(idempotency_key=key))
-        client.post(f"/internal/assistant-jobs/{job_id}/finish", headers=service_tokens.headers(idempotency_key="f"))
+        for batch in (0, 1, 1):  # the last one is a repeated step: no change
+            client.portal.call(client.steps.rank_batch, job_id, batch)
+        client.portal.call(client.steps.finish_assistant_job, job_id)
         job = client.get(f"/assistant/jobs/{job_id}", headers=rec).json()
         assert job["status"] == "SUCCEEDED" and job["progress"]["done"] == 2
         assert [e["candidate_name"] for e in job["result"]["ranking"]] == ["Alice", "Bob"]
@@ -117,4 +119,3 @@ def test_long_ranking_job_runs_batch_by_batch(make_client, tokens, service_token
         assert client.get(f"/assistant/jobs/{job_id}", headers=other).status_code == 404
         assert client.post("/assistant/jobs", json={"kind": "rank_applicants", "job_id": JOB},
                            headers=other).status_code == 404  # not their job: Application says 404
-        assert client.post(f"/internal/assistant-jobs/{job_id}/finish").status_code == 401

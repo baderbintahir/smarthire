@@ -11,7 +11,6 @@ The answer goes out as SERVER-SENT EVENTS: one HTTP response that stays open, th
 Before the stream opens, everything that can be refused is refused with a normal JSON error: an unknown
 conversation (404), the model unavailable with no fallback for this intent (503 LLM_UNAVAILABLE)."""
 
-import asyncio
 import json
 import logging
 import time
@@ -19,6 +18,8 @@ from collections.abc import AsyncIterator
 
 from smarthire_common.auth import CurrentUser
 from smarthire_common.errors import AppError, NotFoundError
+from smarthire_common.events import new_event
+from smarthire_common.mongo_outbox import add_outbox_event
 
 from app import metrics
 from app.domain.intents import classify
@@ -26,7 +27,6 @@ from app.repositories import conversations
 from app.services.llm import LLMUnavailable, Usage
 
 log = logging.getLogger(__name__)
-_background: set[asyncio.Task] = set()  # keeps fire-and-forget tasks alive until they finish
 
 AGENT_ROLE = {"recruiter": "RECRUITER", "candidate": "CANDIDATE"}
 WITH_FALLBACK = {"explain_ranking"}  # intents that can still be answered without the model
@@ -84,24 +84,20 @@ async def stream_answer(state, user: CurrentUser, agent: str, body, tools, conve
     metrics.QUERIES.labels(agent=agent, intent=intent, outcome="degraded" if degraded else "ok").inc()
     yield _event("done", {"message_id": message_id, "degraded": degraded, "refused": usage.refused,
                           "tokens_in": usage.tokens_in, "tokens_out": usage.tokens_out})
-    _record_usage(state, message_id, AGENT_ROLE[agent], intent, usage, time.perf_counter() - started)
+    await _record_usage(str(user.user_id), message_id, AGENT_ROLE[agent], intent, usage, time.perf_counter() - started)
 
 
-def _record_usage(state, message_id: str, role: str, intent: str, usage: Usage, seconds: float) -> None:
-    """The AssistantQueryCompleted fact for Analytics (Step 16.7), through the orchestrator (only workflows
-    record facts, design v2.0). Best effort, in the background: the user already has the answer."""
-    async def record() -> None:
-        try:
-            await state.orchestrator.run_action(
-                "record-assistant-usage", key={"message_id": message_id},
-                input={"role": role, "intent": intent, "tokens_in": usage.tokens_in, "tokens_out": usage.tokens_out,
-                       "latency_ms": int(seconds * 1000)})
-        except Exception as exc:  # orchestrator down: one usage fact lost, the conversation is unaffected
-            log.warning("could not record assistant usage for %s: %s", message_id, exc)
-
-    task = asyncio.create_task(record())
-    _background.add(task)
-    task.add_done_callback(_background.discard)
+async def _record_usage(user_id: str, message_id: str, role: str, intent: str, usage: Usage, seconds: float) -> None:
+    """The AssistantQueryCompleted event for Analytics (Step 16.7; design v3.0: Kafka, through the Mongo outbox).
+    Best effort: the user already has the answer, so a failure only loses one usage count. The event id is the
+    message's, so it is counted once."""
+    payload = {"user_id": user_id, "role": role, "intent": intent, "tokens_in": usage.tokens_in,
+               "tokens_out": usage.tokens_out, "latency_ms": int(seconds * 1000)}
+    try:
+        await add_outbox_event(new_event("AssistantQueryCompleted", producer="ai_assistant", payload=payload),
+                               key=user_id, session=None)
+    except Exception as exc:  # Mongo hiccup: one usage count lost, the conversation is unaffected
+        log.warning("could not record assistant usage for %s: %s", message_id, exc)
 
 
 async def my_conversations(user: CurrentUser) -> list[dict]:

@@ -2,7 +2,7 @@
 
     POST /assistant/jobs         the recruiter's request: the applicant list is read NOW, with their token
                                  (Application's owner check), then the orchestrator's AssistantRankingWorkflow
-                                 runs it: 202 + the job id right away
+                                 (started by name) runs it: 202 + the job id right away
     commit step                  create the job document (RUNNING)
     rank_batch steps (one each)  score + meaning similarity for 25 applications, saved
     finish step                  order them, and a short model summary of the top ones if the model is up
@@ -17,6 +17,7 @@ import httpx
 from smarthire_common.auth import CurrentUser
 from smarthire_common.errors import NotFoundError
 from smarthire_common.models import new_id
+from smarthire_common.workflow_ids import workflow_id
 
 from app.domain.prompts import system_prompt
 from app.domain.ranking import rank
@@ -32,8 +33,8 @@ async def start(state, user: CurrentUser, tools, job_id: str) -> dict:
            "params": {"job_id": job_id, "applications": [
                {"application_id": str(a["id"]), "candidate_id": str(a["candidate_id"]),
                 "candidate_name": a["candidate_name"]} for a in applicants]}}
-    return await state.orchestrator.run_action("rank-applicants", key={"assistant_job_id": job["_id"]},
-                                               input={"job": job})
+    return await state.workflows.run("AssistantRankingWorkflow", id=workflow_id("assistant-job", job["_id"]),
+                                     input={"job": job})
 
 
 def view(doc: dict) -> dict:
@@ -61,7 +62,7 @@ async def _internal(http: httpx.AsyncClient, url: str, **params) -> dict | None:
     response = await http.get(url, params=params)
     if response.status_code == 404:
         return None
-    response.raise_for_status()  # anything else: the step fails and the orchestrator retries it
+    response.raise_for_status()  # anything else: the step fails and Temporal retries it
     return response.json()
 
 

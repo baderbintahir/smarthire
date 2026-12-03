@@ -4,6 +4,7 @@ from smarthire_common.config import BaseServiceSettings
 class Settings(BaseServiceSettings):
     service_name: str = "ai_assistant"
     port: int = 8010
+    activity_task_queue: str = "assistant-tq"  # design v3.0: where this service runs its activities
     mongo_url: str = "mongodb://localhost:27017/?directConnection=true"  # mongo:27017 in Compose
     mongo_database: str = "assistant"  # conversations, messages, assistant_jobs (E.11)
     redis_url: str = "redis://localhost:6379/0"  # token denylist (it verifies user tokens, rule 7)

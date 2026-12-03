@@ -1,5 +1,5 @@
-"""Long-running assistant jobs (Step 16.6, E.11 `assistant_jobs`). The orchestrator's AssistantRankingWorkflow
-fills them batch by batch; every write is idempotent (keyed by the job id and the application id), so a
+"""Long-running assistant jobs (Step 16.6, E.11 `assistant_jobs`). AssistantRankingWorkflow's steps (our activities)
+fill them batch by batch; every write is idempotent (keyed by the job id and the application id), so a
 repeated workflow step changes nothing."""
 
 from datetime import UTC, datetime
