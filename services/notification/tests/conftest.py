@@ -1,5 +1,4 @@
-"""Real Postgres (own user + schema, schema built by the real migrations). Every test starts empty
-(the seeded templates are kept)."""
+"""Real Postgres (own user + schema, built by the real migrations) and Redis. Every test starts empty."""
 
 import os
 from pathlib import Path
@@ -12,12 +11,18 @@ from smarthire_common import db, testing
 os.environ.setdefault("DATABASE_URL", "postgresql+asyncpg://unused@localhost/unused")
 
 SERVICE_DIR = Path(__file__).resolve().parents[1]
-TABLES = ["notification_log"]  # NOT notification_templates: seeded by the migration
+TABLES = ["notification_log", "in_app_notifications", "processed_events", "outbox"]
 
 
 @pytest.fixture(scope="session")
 def database_url():
     with testing.service_postgres("notification") as url:
+        yield url
+
+
+@pytest.fixture(scope="session")
+def redis_url():
+    with testing.redis_container() as url:
         yield url
 
 
@@ -29,35 +34,31 @@ def migrated(database_url):
 
 
 @pytest.fixture
-async def database(migrated, database_url):
+async def database(migrated, database_url, redis_url):
+    from smarthire_common.redis import close_redis, init_redis
+
     await testing.truncate(database_url, TABLES)
     db.init_db(database_url)  # no app runs in these tests
+    init_redis(redis_url)
     yield
+    await close_redis()
     await db.close_db()
 
 
 @pytest.fixture(scope="session")
-def service_tokens():
-    return testing.ServiceTokenFactory()  # the orchestrator's tokens for /internal/*
+def tokens():
+    return testing.TokenFactory()
 
 
 @pytest.fixture
-def make_client(migrated, database_url, service_tokens):
-    """A TestClient with a fake mailer: make_client(mailer) -> client."""
-    from contextlib import ExitStack
-
+def client(migrated, database_url, redis_url, tokens):
     from fastapi.testclient import TestClient
 
     from app.config import Settings
     from app.main import create_app
 
     testing.run(testing.truncate(database_url, TABLES))
-    stack = ExitStack()
-
-    def make(mailer):
-        settings = Settings(database_url=database_url, _env_file=None)
-        return stack.enter_context(TestClient(create_app(settings, service_key_provider=service_tokens.key_provider,
-                                                         mailer=mailer)))
-
-    yield make
-    stack.close()
+    settings = Settings(database_url=database_url, redis_url=redis_url, kafka_enabled=False, sender_enabled=False,
+                        _env_file=None)
+    with TestClient(create_app(settings, key_provider=tokens.key_provider, mailer=lambda *a: None)) as c:
+        yield c

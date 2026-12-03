@@ -1,0 +1,7 @@
+Subject: Your application for {job_title}: {to_stage}
+
+Hello,
+
+Your application for {job_title} has moved to the {to_stage} stage.
+
+- SmartHire

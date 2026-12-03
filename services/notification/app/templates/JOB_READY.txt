@@ -1,0 +1,7 @@
+Subject: Your job "{job_title}" is live
+
+Hello,
+
+Your job "{job_title}" has been published and is accepting applications.
+
+- SmartHire

@@ -1,0 +1,7 @@
+Subject: We received your application for {job_title}
+
+Hello,
+
+Thank you for applying for {job_title}. We will let you know as soon as there is news.
+
+- SmartHire

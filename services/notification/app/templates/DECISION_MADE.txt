@@ -1,0 +1,7 @@
+Subject: An update on your application for {job_title}
+
+Hello,
+
+{decision_message}
+
+- SmartHire

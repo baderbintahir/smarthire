@@ -1,0 +1,8 @@
+Subject: Your job could not be published
+
+Hello,
+
+We could not publish your job: {reason}
+Please try publishing it again.
+
+- SmartHire

@@ -9,3 +9,7 @@ class Settings(BaseServiceSettings):
     smtp_host: str = "localhost"  # mailpit in Compose (catches every email, web UI on :8025)
     smtp_port: int = 1025
     smtp_from: str = "SmartHire <no-reply@smarthire.local>"
+    redis_url: str = "redis://localhost:6379/0"  # token denylist + live push (pub/sub notifications:{user_id})
+    identity_url: str = "http://identity:8001"  # where to send a user's email (internal read)
+    sender_enabled: bool = True  # the background email sender; tests call send_due() themselves
+    sender_interval_seconds: float = 2.0
