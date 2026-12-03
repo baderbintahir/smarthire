@@ -95,6 +95,23 @@ upstreams:
         # 502/504/refused/timeouts = the node itself is broken. NOT 503: a service answers 503 when one of
         # ITS dependencies is down, which is no reason to stop routing to it
         unhealthy: { http_statuses: [502, 504], http_failures: 3, tcp_failures: 2, timeouts: 3 }
+  - id: notification
+    type: roundrobin
+    nodes: { "notification:8007": 1 }
+    timeout: { connect: 2, send: 10, read: 300 }     # design v3.0: the SSE stream stays open (heartbeat every 15 s)
+    checks:                                         # Step 14.2: stop sending to a node that's down
+      active:                                       # poll readiness; also what brings a node BACK
+        type: http
+        http_path: /health/ready
+        timeout: 2
+        healthy: { interval: 2, successes: 1 }
+        unhealthy: { interval: 2, http_failures: 2, tcp_failures: 2, timeouts: 2 }
+      passive:                                      # learn from real traffic between polls
+        healthy: { http_statuses: [200, 201, 202, 204], successes: 3 }
+        # 502/504/refused/timeouts = the node itself is broken. NOT 503: a service answers 503 when one of
+        # ITS dependencies is down, which is no reason to stop routing to it
+        unhealthy: { http_statuses: [502, 504], http_failures: 3, tcp_failures: 2, timeouts: 3 }
+
   - id: ai_assistant
     type: roundrobin
     nodes: { "ai_assistant:8010": 1 }
@@ -308,6 +325,13 @@ routes:
   - id: assistant                                # SSE: see Step 4.5 notes in CLAUDE.md
     uris: [/api/assistant, /api/assistant/*]
     upstream_id: ai_assistant
+    plugin_config_id: authenticated
+    plugins:
+      proxy-rewrite: { regex_uri: ["^/api/(.*)", "/$1"] }
+
+  - id: notifications                            # design v3.0: in-app notifications (list, read marks, SSE stream)
+    uris: [/api/notifications, /api/notifications/*]
+    upstream_id: notification
     plugin_config_id: authenticated
     plugins:
       proxy-rewrite: { regex_uri: ["^/api/(.*)", "/$1"] }
