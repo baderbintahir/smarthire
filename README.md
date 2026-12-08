@@ -12,6 +12,7 @@ Read the docs as a website: **https://baderbintahir.github.io/smarthire/** (arch
 | Document | What it is |
 | --- | --- |
 | [`docs/architecture.html`](docs/architecture.html) | **The design**: diagrams, the 19 end-to-end flows, workflows, events, schemas, Redis keys, API reference. Open it in a browser (works offline). |
+| [`docs/code-flows.md`](docs/code-flows.md) | **Navigate the code by flow**: each flow (register, publish, apply, events, notifications, ...) as ordered links to the exact functions, in the order they run. |
 | [`docs/implementation-plan.md`](docs/implementation-plan.md) | The step-by-step build plan, the database design (Appendix E) and the architecture decisions (Appendix F). |
 | [`docs/api-walkthrough.md`](docs/api-walkthrough.md) ([web version](https://baderbintahir.github.io/smarthire/api-walkthrough.html)) | **Every API call in order** to test the whole flow: method, path, token, body, what each step saves. |
 | [`docs/part-a-checkpoint.md`](docs/part-a-checkpoint.md) | Part A checkpoint: what works, how it was tested, load and chaos results. |

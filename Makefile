@@ -4,7 +4,7 @@
 .DEFAULT_GOAL := help
 
 # Targets are actions, not files: always run them even if a file/folder of that name exists
-.PHONY: help up down ps logs migrate test test-gateway test-workflows test-e2e test-contracts load-setup load-test load-verify chaos api-walkthrough keys check-s
+.PHONY: help up down ps logs migrate test test-gateway test-workflows test-e2e test-contracts load-setup load-test load-verify chaos api-walkthrough code-flows keys check-s
 
 # Where a service's code lives: s=common is the shared library, anything else is services/<s>
 SERVICE_DIR = $(if $(filter common,$(s)),libs/smarthire_common,services/$(s))
@@ -58,6 +58,9 @@ chaos: ## During a load test: stop/start Scoring, Notification, Analytics, Candi
 
 api-walkthrough: ## Regenerate docs/api-walkthrough.{md,html} from the Postman collection
 	python3 postman/walkthrough.py
+
+code-flows: ## Regenerate docs/code-flows.md (every flow as ordered links into the code)
+	python3 scripts/code_flows.py
 
 keys: ## Generate dev keys: Identity's JWT key and the Temporal payload key (secrets/, gitignored)
 	@# Identity's script refuses to replace an existing key (that would log everyone out): don't stop on it
