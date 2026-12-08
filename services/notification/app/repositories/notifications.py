@@ -30,6 +30,14 @@ async def due_ids(session: AsyncSession, limit: int) -> list[uuid.UUID]:
     return list((await session.execute(stmt)).scalars())
 
 
+async def queued_stats(session: AsyncSession) -> tuple[int, float]:
+    """How many emails wait (QUEUED) and the age in seconds of the oldest one (0 when none): the sender's backlog."""
+    stmt = select(func.count(), func.coalesce(func.extract("epoch", func.now() - func.min(NotificationLog.created_at)), 0)
+                  ).where(NotificationLog.status == EmailStatus.QUEUED)
+    count, oldest = (await session.execute(stmt)).one()
+    return count, float(oldest)
+
+
 async def lock_for_sending(session: AsyncSession, notification_id: uuid.UUID) -> NotificationLog | None:
     """Lock the row until commit. SKIP LOCKED: if another sender has this email right now, None."""
     stmt = select(NotificationLog).where(NotificationLog.id == notification_id).with_for_update(skip_locked=True)

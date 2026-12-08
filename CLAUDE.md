@@ -30,12 +30,13 @@ Each phase/step may run in a fresh conversation. Do not expect prior chat contex
 
 ## Stack
 Python 3.12, FastAPI, uv, PostgreSQL (SQLAlchemy 2.0 async + Alembic),
-MongoDB (PyMongo async), Redis, Temporal (temporalio, orchestrator only), MinIO, Qdrant, LangGraph,
+MongoDB (PyMongo async), Redis, Kafka + Schema Registry (confluent-kafka), Temporal (temporalio: workflows in the
+orchestrator, activities in each service), TimescaleDB (analytics), MinIO, Qdrant, LangGraph,
 OpenTelemetry, Jaeger, Prometheus, Grafana, Docker Compose, pytest.
 
 ## Services
 identity, job, job_enrichment, candidate, application, scoring, notification,
-analytics, semantic_index, ai_assistant, bff_web, orchestrator (design v2.1). Gateway: Apache APISIX (config in infra/apisix).
+analytics, semantic_index, ai_assistant, bff_web, orchestrator (design v3.0). Gateway: Apache APISIX (config in infra/apisix).
 
 ## Architecture rules (never break these)
 1. Database per service: a service never reads another service's tables.
@@ -108,9 +109,12 @@ Update this as steps finish. Mark `[x]` only when "Done when" is verified.
 - [x] Phase 16 AI assistant (part-b): [x] 16.1 Claude client + breaker · [x] 16.2 tools · [x] 16.3 recruiter graph · [x] 16.4 candidate graph · [x] 16.5 SSE endpoints + conversations · [x] 16.6 ranking jobs · [x] 16.7 metrics/tracing (ai_assistant 19, orchestrator 36)
 - [x] Phase 17 Testing, docs, polish (part-b): [x] 17.1 contract tests (35) · [x] 17.2 e2e journey (1) · [x] 17.3 README · [x] 17.4 rule review; tag v1.0 pending the user's go (and 14.6)
 
-- [ ] Phase 18 Review 2 (design v3.0, branch `feedback-1`): [x] F1 docs · [x] F2 Temporal by name + activities · [x] F3 Kafka back · [x] F4 analytics on Kafka + TimescaleDB · [x] F5 notification on Kafka + in-app · [x] F6 live suites + Postman (workflows 14, e2e 1, gateway 14, newman 53/36/0); full rewrite of architecture.html's v2.1 sections still open
+- [x] Phase 18 Review 2 (design v3.0, merged into main): [x] F1 docs · [x] F2 Temporal by name + activities · [x] F3 Kafka back · [x] F4 analytics on Kafka + TimescaleDB · [x] F5 notification on Kafka + in-app · [x] F6 live suites + Postman (workflows 14, e2e 1, gateway 14, newman 53/36/0), architecture.html rewritten to v3.0, README, plan Appendix E, alerts + dashboards for Kafka/outbox/email sender
 
-**Next step:** Phase 18 is built and verified live on `feedback-1` (not pushed, not merged). Open: rewrite the v2.1 sections of architecture.html (the Review 2 entry supersedes them), then merge to main when the user asks. Before that, Phases 0-17 were built and merged into `main` (2026-11-30; `part-b` = main, stash dropped). Open: the user adds `ANTHROPIC_API_KEY` (and optionally `LLM_MODEL`) to `.env` + `.env.example` (Claude can't edit `.env*`), then a live check with a real model (`make test-e2e` takes the streamed-answer branch), then tag v1.0. v0.1-core still needs the 14.6 screenshots.
+**Next step:** Phases 0-18 are built and on `main` (Phase 18 = design v3.0, merged 2026-12-08 and pushed with
+`feedback-1`). Open, all the user's steps: add `ANTHROPIC_API_KEY` (and optionally `LLM_MODEL`) to `.env` +
+`.env.example` (Claude can't edit `.env*`), then a live check with a real model (`make test-e2e` takes the
+streamed-answer branch), then tag v1.0. v0.1-core still needs the 14.6 screenshots.
 
 ## Decisions & notes
 (Append facts future sessions need that aren't obvious from the code, e.g.
@@ -911,3 +915,11 @@ chosen library variants, deviations from the plan, ports changed, known TODOs.)
   Backup of the DB before the switch: /tmp/smarthire-f2/pg_before_v3.sql (temporary).
 - Phase 18 live gotchas: APISIX did NOT hot-reload the new notifications route (restart the gateway after
   editing apisix.yaml if a new route 404s); Postman now registers fresh emails each run (pre-request scripts).
+- PHASE 18 FINALIZED (2026-12-08): architecture.html sections rewritten to v3.0 (diagrams, flows, tables), README,
+  plan Appendix E (E.8 notification, E.9 TimescaleDB facts + continuous aggregates, E.10 outbox back, E.13
+  `notifications:{user_id}` channel, E.14). Monitoring: notification exports `smarthire_emails_total{outcome}`,
+  `smarthire_email_backlog`, `smarthire_email_oldest_age_seconds` (updated every sender round); alerts
+  ActivitiesRetrying, ConsumerLagGrowing, MessageDeadLettered, OutboxStuck, EmailsFailing, EmailBacklogGrowing
+  (WorkflowStepsFailing on /internal/* removed); async-processing dashboard rows Activities / Kafka events / Email
+  sender (v2.1 rows on POST /actions and /internal/* removed). `make keys` now makes only the payload key (v2.1's
+  secrets/orchestrator/service_private.pem is unused).

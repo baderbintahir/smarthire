@@ -152,6 +152,7 @@ async def test_smtp_down_retries_later_with_backoff(database):
         "SELECT status, attempts, last_error, next_attempt_at - now() > interval '3 seconds' FROM notification_log")
     assert (status, attempts, wait) == ("QUEUED", 1, True) and "down" in error
     assert await sending.send_due(Mailbox()) == {}  # not due yet: the backoff holds it back
+    assert sending.EMAIL_BACKLOG._value.get() == 1  # still waiting: what EmailBacklogGrowing watches
 
 
 async def test_after_the_last_attempt_the_email_fails_and_analytics_hears_of_it(database):

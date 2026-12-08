@@ -18,6 +18,7 @@ from email.message import EmailMessage
 
 import pybreaker
 from opentelemetry.trace import SpanKind
+from prometheus_client import Counter, Gauge
 from smarthire_common.db import session_scope
 from smarthire_common.events import new_event
 from smarthire_common.outbox import add_outbox_event
@@ -31,6 +32,11 @@ from app.services import templates
 log = logging.getLogger(__name__)
 breaker = pybreaker.CircuitBreaker(fail_max=3, reset_timeout=30)  # one per process
 MAX_ATTEMPTS = 6
+
+# Dashboards and alerts (infra/prometheus/alerts.yml EmailsFailing, EmailBacklogGrowing)
+EMAILS = Counter("smarthire_emails_total", "Email send attempts by outcome", ["outcome"])
+EMAIL_BACKLOG = Gauge("smarthire_email_backlog", "Emails QUEUED (waiting for a first try or a retry)")
+EMAIL_OLDEST_AGE = Gauge("smarthire_email_oldest_age_seconds", "Age of the oldest QUEUED email")
 
 
 def backoff(attempts: int) -> timedelta:
@@ -89,8 +95,13 @@ async def send_due(mailer, *, limit: int = 20) -> dict[str, int]:
     for notification_id in ids:
         outcome = await send(notification_id, mailer)
         outcomes[outcome] = outcomes.get(outcome, 0) + 1
+        EMAILS.labels(outcome).inc()
         if outcome == "circuit_open":
             break
+    async with session_scope() as session:
+        backlog, oldest = await repo.queued_stats(session)
+    EMAIL_BACKLOG.set(backlog)
+    EMAIL_OLDEST_AGE.set(oldest)
     return outcomes
 
 

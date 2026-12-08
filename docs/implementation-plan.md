@@ -1143,7 +1143,7 @@ Ask Claude to review the whole repository against `CLAUDE.md`'s architecture rul
 | Kafka for analytics, not internal endpoints | Facts become domain events: the activity that makes a change writes its event to its service's outbox in the same transaction; the relay publishes to Kafka (schemas in Schema Registry); Analytics consumes. `POST /internal/facts` and `AssistantUsageWorkflow` go. |
 | Why store counts instead of computing them | Analytics keeps only the facts (Kafka events) and computes every metric from them per request (cached 10 s). TimescaleDB makes that cheap: `facts` is a hypertable, the per-day series are continuous aggregates. The hand-kept counter tables are dropped, and "rebuild" is just re-reading Kafka into `facts`. |
 | UUID instead of the workflow id | Workflow ids are `uuid5(SMARTHIRE_NAMESPACE, "<kind>:<natural key>")`: UUIDs, but the same key still gives the same id, so Temporal still blocks duplicates. |
-| TimescaleDB, metrics from the assignment | Postgres image `timescale/timescaledb` (same major version); the extension only in the `smarthire` database. Metrics API gains AI assistant usage (Part B) and counts failures from scoring, notifications (email FAILED) and indexing (resume parsed but not indexed). |
+| TimescaleDB, metrics from the assignment | Postgres 16 with TimescaleDB (`smarthire-postgres:16-timescale`, same major version); the extension only in the `smarthire` database. Metrics API gains AI assistant usage (Part B) and counts failures from scoring, notifications (email FAILED) and indexing (resume parsed but not indexed). |
 | Kafka for email notifications | Notification consumes the same events (no `SendEmailWorkflow`): event -> template + recipient -> in-app row + email row (one transaction, idempotent by event id) -> a background sender with retries, backoff and the circuit breaker. |
 
 Kept from v2.1: workflow-first writes (Update-with-Start + `commit` update, 503 `WORKFLOWS_UNAVAILABLE` / `STILL_PROCESSING`), the orchestrator as the only home of workflow code, idempotent steps, business "no" = non-retryable error with status and code. Internal READ endpoints (contact, resume text, scores, similarity, structured job) stay as HTTP.
@@ -1161,7 +1161,7 @@ Kafka, Schema Registry, Kafka UI, `kafka-init`, `schema-init` (restored from bef
 **Done when:** every event appears on its topic once per change (retried activity = no duplicate); Kafka stopped -> backlog, drained after restart.
 
 ### Step F4 — Analytics on Kafka + TimescaleDB
-Postgres image -> `timescale/timescaledb:<2.x>-pg16`, `shared_preload_libraries=timescaledb`, extension created by a one-shot `postgres-extensions` container (superuser, idempotent, runs every `up`). Analytics: consumer (group `analytics`) -> `processed_events` + `facts` in one transaction; `facts` hypertable on `occurred_at`; continuous aggregates `applications_daily`, `failures_daily`, `ai_usage_daily` (real-time); every other metric is a query over `facts`; projection tables dropped; `/internal/facts` removed; `rebuild` = reset the group's offsets and re-read. Metrics API adds `ai_assistant_usage` and new failure sources.
+Postgres image -> `smarthire-postgres:16-timescale` (built from `infra/postgres/Dockerfile`: Debian `postgres:16` + TimescaleDB 2.32; the official `timescale/timescaledb` image is Alpine, whose different collation would need a re-index of the existing data), `shared_preload_libraries=timescaledb`, extension created by a one-shot `postgres-extensions` container (superuser, idempotent, runs every `up`). Analytics: consumer (group `analytics`) -> `processed_events` + `facts` in one transaction; `facts` hypertable on `occurred_at`; continuous aggregates `applications_daily`, `failures_daily`, `ai_usage_daily` (real-time); every other metric is a query over `facts`; projection tables dropped; `/internal/facts` removed; `rebuild` = reset the group's offsets and re-read. Metrics API adds `ai_assistant_usage` and new failure sources.
 **Done when:** the metrics follow the actions in the e2e; deleting `facts` + rebuild gives identical numbers.
 
 ### Step F5 — Notification on Kafka, in-app notifications
@@ -1535,94 +1535,95 @@ Plus `outbox` and `processed_events` (E.10). Idempotency-Key responses live in R
 
 ## E.8 Notification (PostgreSQL, schema `notification`)
 
-```sql
-CREATE TABLE notification_templates (
-  code        text PRIMARY KEY,           -- APPLICATION_RECEIVED, STAGE_CHANGED, ...
-  subject     text NOT NULL,
-  body        text NOT NULL,
-  updated_at  timestamptz NOT NULL DEFAULT now()
-);
+Design v3.0: templates are FILES (`services/notification/app/templates/<CODE>.txt`, subject on the first line), not a
+table; every notification is stored twice, as an in-app row and as an email row, in ONE transaction of the Kafka
+consumer (key `<event_id>:<template>`, so a redelivered event creates nothing new).
 
-CREATE TABLE notification_log (
+```sql
+CREATE TABLE notification_log (            -- one email
   id                uuid PRIMARY KEY,
   notification_key  text NOT NULL UNIQUE,  -- event_id + ':' + template code
   recipient         text NOT NULL,
-  template_code     text NOT NULL REFERENCES notification_templates(code),
-  payload           jsonb NOT NULL,
+  template_code     text NOT NULL,         -- a file in app/templates/
+  payload           jsonb NOT NULL,        -- template variables
   status            email_status NOT NULL DEFAULT 'QUEUED',  -- ENUM ('QUEUED','SENT','FAILED')
   attempts          int NOT NULL DEFAULT 0 CHECK (attempts >= 0),
   last_error        text,
+  next_attempt_at   timestamptz NOT NULL DEFAULT now(),      -- backoff: 5 s doubling to 5 min
   created_at        timestamptz NOT NULL DEFAULT now(),
   sent_at           timestamptz
 );
 CREATE INDEX ix_notification_log_status_created ON notification_log (status, created_at);
+CREATE INDEX ix_notification_log_due ON notification_log (next_attempt_at) WHERE status = 'QUEUED';
+
+CREATE TABLE in_app_notifications (        -- what GET /notifications lists
+  id                uuid PRIMARY KEY,
+  notification_key  text NOT NULL UNIQUE,  -- same key as the email
+  user_id           uuid NOT NULL,
+  template_code     text NOT NULL,
+  title             text NOT NULL,
+  body              text NOT NULL,
+  link              jsonb NOT NULL DEFAULT '{}',   -- e.g. {"application_id": ...}
+  created_at        timestamptz NOT NULL DEFAULT now(),
+  read_at           timestamptz
+);
+CREATE INDEX ix_in_app_notifications_user_created ON in_app_notifications (user_id, created_at DESC, id DESC);
+CREATE INDEX ix_in_app_notifications_unread ON in_app_notifications (user_id) WHERE read_at IS NULL;
+-- + outbox (SystemFailure when an email gives up) and processed_events (E.10)
 ```
 
-`notification_key` unique makes each email idempotent at the database level. Retention: delete SENT rows after 90 days.
+`notification_key` unique makes each notification idempotent at the database level. The sender picks QUEUED rows
+whose `next_attempt_at` has passed (`FOR UPDATE SKIP LOCKED`); after 6 attempts the row is FAILED and a
+SystemFailure event goes out. After commit, the consumer publishes the new in-app row on Redis channel
+`notifications:{user_id}` (E.13), which every open SSE stream of that user listens to. Retention: delete SENT
+emails after 90 days.
 
-## E.9 Analytics (PostgreSQL, schema `analytics` + Redis cache)
+## E.9 Analytics (PostgreSQL + TimescaleDB, schema `analytics` + Redis cache)
 
-```sql
-CREATE TABLE metric_counters (
-  name   text PRIMARY KEY,                 -- total_candidates, total_recruiters, total_jobs_published
-  value  bigint NOT NULL DEFAULT 0 CHECK (value >= 0)
-);
-CREATE TABLE applications_daily (
-  day    date PRIMARY KEY,
-  count  int NOT NULL DEFAULT 0
-);
-CREATE TABLE job_application_counts (
-  job_id  uuid PRIMARY KEY,
-  title   text NOT NULL,
-  count   int NOT NULL DEFAULT 0
-);
-CREATE INDEX ix_job_application_counts_count ON job_application_counts (count DESC);
-CREATE TABLE candidate_application_counts (
-  candidate_id  uuid PRIMARY KEY,
-  count         int NOT NULL DEFAULT 0
-);
-CREATE TABLE application_timeline (
-  application_id  uuid PRIMARY KEY,
-  job_id          uuid NOT NULL,
-  candidate_id    uuid NOT NULL,
-  submitted_at    timestamptz NOT NULL,
-  interview_at    timestamptz,
-  hired_at        timestamptz
-);
-CREATE TABLE failures_daily (
-  day     date NOT NULL,
-  source  text NOT NULL,
-  count   int NOT NULL DEFAULT 0,
-  PRIMARY KEY (day, source)
-);
-CREATE TABLE ai_usage_daily (
-  day    date NOT NULL,
-  role   user_role NOT NULL,               -- this schema's own ENUM ('CANDIDATE','RECRUITER','ADMIN')
-  kind   ai_usage_kind NOT NULL,           -- ENUM ('QUERY','SUMMARY')
-  count  int NOT NULL DEFAULT 0,
-  PRIMARY KEY (day, role, kind)
-);
-```
-
-All updates are upserts (`INSERT … ON CONFLICT DO UPDATE SET count = count + 1`) inside the same transaction as the `facts` insert (design v2.0). This schema is a **disposable read model**: it can be dropped and rebuilt by replaying the `facts` table (`python -m app.cli rebuild`).
+Design v3.0: Analytics keeps only the FACTS (the Kafka events it consumes) and computes every metric from them per
+request (cached 10 s). The v2.x projection tables (counters, per-job and per-candidate counts, timeline,
+published jobs) are dropped (migration 0005).
 
 ```sql
--- Design v2.0: Analytics' own append-only history. Workflows record facts through POST /internal/facts
+-- One row per consumed event. Consumer group `analytics` inserts it in the same transaction as processed_events
 CREATE TABLE facts (
-  fact_id     text PRIMARY KEY,                -- workflow id + run id + kind: a retried step is stored once
+  fact_id     text NOT NULL,                   -- the event's event_id
   kind        fact_kind NOT NULL,              -- ENUM ('UserRegistered','RoleGranted','RoleRevoked',
                 -- 'JobReady','JobPublishFailed','ApplicationSubmitted','ApplicationStageChanged',
                 -- 'ApplicationDecisionMade','CandidateScored','SystemFailure','AssistantQueryCompleted')
-  occurred_at timestamptz NOT NULL,            -- when it happened (a rebuild replays in this order)
+  occurred_at timestamptz NOT NULL,            -- the event's occurred_at
   data        jsonb NOT NULL,                  -- only the fields the metrics need (ids, a title, a stage)
-  recorded_at timestamptz NOT NULL DEFAULT now()
+  recorded_at timestamptz NOT NULL DEFAULT now(),
+  PRIMARY KEY (fact_id, occurred_at)           -- a hypertable's unique keys must contain the time column
 );
-CREATE INDEX ix_facts_occurred_at ON facts (occurred_at);
+CREATE INDEX ix_facts_kind_occurred_at ON facts (kind, occurred_at);
+SELECT timescaledb.create_hypertable('facts', timescaledb.by_range('occurred_at', INTERVAL '30 days'));
+
+-- Continuous aggregates (materialized_only = false: rows newer than the last refresh are added live).
+-- Policy: refresh everything older than 1 hour, every hour
+CREATE MATERIALIZED VIEW applications_daily WITH (timescaledb.continuous) AS
+  SELECT time_bucket('1 day', occurred_at) AS day, count(*) FROM facts
+  WHERE kind = 'ApplicationSubmitted' GROUP BY 1;
+CREATE MATERIALIZED VIEW failures_daily WITH (timescaledb.continuous) AS      -- by source
+  SELECT time_bucket('1 day', occurred_at) AS day,
+         CASE WHEN kind = 'JobPublishFailed' THEN 'job_publishing_workflow' ELSE data->>'source' END AS source,
+         count(*) FROM facts WHERE kind IN ('SystemFailure', 'JobPublishFailed') GROUP BY 1, 2;
+CREATE MATERIALIZED VIEW ai_usage_daily WITH (timescaledb.continuous) AS      -- by role and intent
+  SELECT time_bucket('1 day', occurred_at) AS day, data->>'role' AS role, data->>'intent' AS intent, count(*)
+  FROM facts WHERE kind = 'AssistantQueryCompleted' GROUP BY 1, 2, 3;
+-- + processed_events (E.10)
 ```
+
+Every other metric (totals, most applied jobs, application-to-interview rate, average days to hire, applications
+per candidate) is a query over `facts` in `app/repositories/metrics.py`. The extension lives in schema `timescaledb`
+and is created by the one-shot `postgres-extensions` container (`infra/postgres/extensions.sql`, superuser);
+the Postgres image is `smarthire-postgres:16-timescale` (`infra/postgres/Dockerfile`). Rebuilding: reset the
+`analytics` group's offsets and re-read the fact topics (kept forever, E.10); `python -m app.cli refresh`
+refreshes the aggregates at once.
 
 ## E.10 Shared tables (every PostgreSQL service that publishes or consumes)
 
-> **Removed in design v2.0 (Phase 14T, Step T10).** No service has `outbox` or `processed_events` any more: follow-ups are orchestrator workflow steps, and steps are idempotent by their own keys. Analytics keeps an append-only `facts` table instead (E.9). The definitions below are kept for history (the contract migrations recreate them on downgrade).
+> **Back in design v3.0 (Phase 18).** Removed in v2.0, restored for Kafka. `outbox` in identity, job, candidate, application and notification (the activity writes its event in its own transaction; chassis `add_outbox_event` / `add_outbox_event_once` for fixed event ids); `processed_events` in the consumers, analytics and notification. Scoring and ai_assistant use the Mongo outbox (E.11). Migrations: identity 0009, job/candidate 0006, application 0004, analytics 0005, notification 0004.
 
 ```sql
 CREATE TABLE outbox (
@@ -1652,7 +1653,7 @@ CREATE TABLE processed_events (
 | Composite primary key on `processed_events` | The idempotency check itself: duplicate insert = already processed |
 | Outbox retention | Delete published rows older than 7 days (daily job) |
 | `processed_events` retention | 30 days: longer than any realistic redelivery. History topics are kept forever (read models are rebuilt by replaying them), so redelivery is bounded by committed consumer offsets, which the broker keeps for a year (`offsets.retention.minutes`) |
-| Kafka topic retention | Fact topics (`identity.users`, `jobs.lifecycle`, `candidates.profile`, `applications.lifecycle`, `scoring.results`, `system.failures`, `assistant.usage`): forever. `jobs.commands` and every `.dlq`: 7 days |
+| Kafka topic retention | Fact topics (`identity.users`, `jobs.lifecycle`, `applications.lifecycle`, `scoring.results`, `system.failures`, `assistant.usage`): forever. Every `.dlq`: 7 days |
 
 ## E.11 MongoDB collections
 
@@ -1713,6 +1714,7 @@ One Redis. A key is shared only where its writer and readers are listed. Redis n
 | `login_fail:{email}` / `login_fail_ip:{ip}` | Identity | Identity | Failed-login counters | 15 min |
 | `idem:{user_id}:{key}` | Application | Application | Result of an `Idempotency-Key` request | 24 h |
 | `metrics:dashboard` | Analytics | Analytics | Cached metrics response | 10 s |
+| `notifications:{user_id}` (pub/sub channel, not a key) | Notification consumer | Notification SSE streams (any replica) | A new in-app notification, pushed after commit | none (nothing stored) |
 | `plugin-limit-count:*` | Gateway | Gateway | Rate-limit counters | 1 min |
 
 Refresh token format: the cookie holds `{sid}.{secret}`. Refresh runs ONE Lua script: no session -> invalid; secret hash matches -> store the new hash and renew the TTL; mismatch -> an old secret was replayed (reuse), so the session is deleted.
@@ -1724,8 +1726,10 @@ Refresh token format: the cookie holds `{sid}.{secret}`. Refresh runs ONE Lua sc
 | Delete published outbox rows older than 7 days | All publishers | Daily |
 | Delete processed_events older than 30 days | All consumers | Daily |
 | Delete SENT notification_log rows older than 90 days | Notification | Weekly |
+| Delete published Mongo outbox documents older than 7 days | Scoring, AI assistant | Daily |
 
-Run them as Celery beat tasks or simple scheduled scripts in each service.
+They run inside each service (chassis `retention.py`, `app/maintenance.py`); run one now with
+`docker compose exec <svc> python -m app.maintenance`.
 
 # Appendix F — Architecture decisions (week-1 review)
 

@@ -135,7 +135,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "sum(increase(http_requests_total{service=\"scoring\", route=\"/internal/scores\", status=\"200\"}[1h]))",
+          "expr": "sum(increase(smarthire_events_consumed_total{consumer=\"analytics\", event_type=\"CandidateScored\", outcome=\"processed\"}[1h]))",
           "legendFormat": "scored"
         }
       ],
@@ -173,8 +173,8 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "sum by (status) (increase(http_requests_total{service=\"notification\", route=\"/internal/emails/{key}/send\"}[1h]))",
-          "legendFormat": "{{status}}"
+          "expr": "sum by (outcome) (increase(smarthire_emails_total{outcome=~\"sent|failed\"}[1h]))",
+          "legendFormat": "{{outcome}}"
         }
       ],
       "gridPos": {

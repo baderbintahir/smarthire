@@ -16,7 +16,7 @@
   "panels": [
     {
       "type": "row",
-      "title": "Workflows (Temporal, all run by the orchestrator)",
+      "title": "Workflows (Temporal: defined in the orchestrator, started by name by the services)",
       "collapsed": false,
       "gridPos": {
         "w": 24,
@@ -267,7 +267,7 @@
     {
       "id": 7,
       "type": "row",
-      "title": "Actions (POST /actions: the caller waits for the commit step)",
+      "title": "Activities (each service's own worker on <service>-tq)",
       "gridPos": {
         "x": 0,
         "y": 17,
@@ -280,7 +280,7 @@
     {
       "id": 8,
       "type": "timeseries",
-      "title": "Actions/s by answer",
+      "title": "Activities/s by task queue",
       "gridPos": {
         "x": 0,
         "y": 18,
@@ -293,21 +293,20 @@
       },
       "targets": [
         {
-          "refId": "A",
-          "expr": "sum by (status) (rate(http_requests_total{service=\"orchestrator\", route=\"/actions/{action}\"}[1m]))",
-          "legendFormat": "{{status}}"
+          "expr": "sum by (task_queue) (rate(temporal_activity_execution_latency_count[1m]))",
+          "legendFormat": "{{task_queue}}",
+          "refId": "A"
         }
       ],
       "fieldConfig": {
         "defaults": {},
         "overrides": []
-      },
-      "description": "200 committed; 4xx a business rule said no; 503 Temporal down (WORKFLOWS_UNAVAILABLE) or no answer in 10 s (STILL_PROCESSING)"
+      }
     },
     {
       "id": 9,
       "type": "timeseries",
-      "title": "Time to commit p95",
+      "title": "Activity failures by type (5 min: retried, or a business no)",
       "gridPos": {
         "x": 12,
         "y": 18,
@@ -320,22 +319,20 @@
       },
       "targets": [
         {
-          "refId": "A",
-          "expr": "histogram_quantile(0.95, sum by (le) (rate(http_request_duration_seconds_bucket{service=\"orchestrator\", route=\"/actions/{action}\"}[5m])))",
-          "legendFormat": "p95"
+          "expr": "sum by (activity_type) (increase(temporal_activity_execution_failed[5m]))",
+          "legendFormat": "{{activity_type}}",
+          "refId": "A"
         }
       ],
       "fieldConfig": {
-        "defaults": {
-          "unit": "s"
-        },
+        "defaults": {},
         "overrides": []
       }
     },
     {
       "id": 10,
       "type": "row",
-      "title": "Workflow steps (the orchestrator's HTTP calls to each service's /internal/* endpoints)",
+      "title": "Kafka events (outbox -> topic -> consumer groups)",
       "gridPos": {
         "x": 0,
         "y": 26,
@@ -348,7 +345,7 @@
     {
       "id": 11,
       "type": "timeseries",
-      "title": "Step calls/s by service",
+      "title": "Published/s by topic",
       "gridPos": {
         "x": 0,
         "y": 27,
@@ -361,9 +358,9 @@
       },
       "targets": [
         {
-          "refId": "A",
-          "expr": "sum by (service) (rate(http_requests_total{route=~\"/internal/.*\"}[1m]))",
-          "legendFormat": "{{service}}"
+          "expr": "sum by (topic) (rate(smarthire_outbox_published_total[1m]))",
+          "legendFormat": "{{topic}}",
+          "refId": "A"
         }
       ],
       "fieldConfig": {
@@ -374,7 +371,7 @@
     {
       "id": 12,
       "type": "timeseries",
-      "title": "Step errors/s (5xx retried, 4xx business answers)",
+      "title": "Outbox backlog and oldest event",
       "gridPos": {
         "x": 8,
         "y": 27,
@@ -387,9 +384,14 @@
       },
       "targets": [
         {
-          "refId": "A",
-          "expr": "sum by (service, status) (rate(http_requests_total{route=~\"/internal/.*\", status=~\"[45]..\"}[1m]))",
-          "legendFormat": "{{service}} {{status}}"
+          "expr": "sum by (service) (smarthire_outbox_backlog)",
+          "legendFormat": "{{service}} waiting",
+          "refId": "A"
+        },
+        {
+          "expr": "max by (service) (smarthire_outbox_oldest_age_seconds)",
+          "legendFormat": "{{service}} oldest (s)",
+          "refId": "B"
         }
       ],
       "fieldConfig": {
@@ -400,7 +402,7 @@
     {
       "id": 13,
       "type": "timeseries",
-      "title": "Step duration p95 by route",
+      "title": "Consumed/s by group and outcome",
       "gridPos": {
         "x": 16,
         "y": 27,
@@ -413,15 +415,135 @@
       },
       "targets": [
         {
-          "refId": "A",
-          "expr": "histogram_quantile(0.95, sum by (le, service, route) (rate(http_request_duration_seconds_bucket{route=~\"/internal/.*\"}[5m])))",
-          "legendFormat": "{{service}} {{route}}"
+          "expr": "sum by (consumer, outcome) (rate(smarthire_events_consumed_total[1m]))",
+          "legendFormat": "{{consumer}} {{outcome}}",
+          "refId": "A"
         }
       ],
       "fieldConfig": {
-        "defaults": {
-          "unit": "s"
+        "defaults": {},
+        "overrides": []
+      }
+    },
+    {
+      "id": 14,
+      "type": "timeseries",
+      "title": "Consumer lag by group",
+      "gridPos": {
+        "x": 0,
+        "y": 35,
+        "w": 12,
+        "h": 8
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "targets": [
+        {
+          "expr": "sum by (consumer) (smarthire_consumer_lag)",
+          "legendFormat": "{{consumer}}",
+          "refId": "A"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {},
+        "overrides": []
+      }
+    },
+    {
+      "id": 15,
+      "type": "timeseries",
+      "title": "Dead-lettered (10 min)",
+      "gridPos": {
+        "x": 12,
+        "y": 35,
+        "w": 12,
+        "h": 8
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "targets": [
+        {
+          "expr": "sum by (consumer, topic) (increase(smarthire_dlq_messages_total[10m]))",
+          "legendFormat": "{{consumer}} <- {{topic}}",
+          "refId": "A"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {},
+        "overrides": []
+      }
+    },
+    {
+      "id": 16,
+      "type": "row",
+      "title": "Email sender (Notification)",
+      "gridPos": {
+        "x": 0,
+        "y": 43,
+        "w": 24,
+        "h": 1
+      },
+      "collapsed": false,
+      "panels": []
+    },
+    {
+      "id": 17,
+      "type": "timeseries",
+      "title": "Email attempts by outcome (5 min)",
+      "gridPos": {
+        "x": 0,
+        "y": 44,
+        "w": 12,
+        "h": 8
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "targets": [
+        {
+          "expr": "sum by (outcome) (increase(smarthire_emails_total[5m]))",
+          "legendFormat": "{{outcome}}",
+          "refId": "A"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {},
+        "overrides": []
+      }
+    },
+    {
+      "id": 18,
+      "type": "timeseries",
+      "title": "Emails waiting and oldest wait",
+      "gridPos": {
+        "x": 12,
+        "y": 44,
+        "w": 12,
+        "h": 8
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "targets": [
+        {
+          "expr": "max(smarthire_email_backlog)",
+          "legendFormat": "queued",
+          "refId": "A"
         },
+        {
+          "expr": "max(smarthire_email_oldest_age_seconds)",
+          "legendFormat": "oldest (s)",
+          "refId": "B"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {},
         "overrides": []
       }
     }

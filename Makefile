@@ -59,7 +59,7 @@ chaos: ## During a load test: stop/start Scoring, Notification, Analytics, Candi
 api-walkthrough: ## Regenerate docs/api-walkthrough.{md,html} from the Postman collection
 	python3 postman/walkthrough.py
 
-keys: ## Generate dev keys: Identity's JWT key, the orchestrator's token + payload keys (secrets/, gitignored)
+keys: ## Generate dev keys: Identity's JWT key and the Temporal payload key (secrets/, gitignored)
 	@# Identity's script refuses to replace an existing key (that would log everyone out): don't stop on it
 	-cd services/identity && uv run python scripts/generate_dev_keys.py
 	cd services/orchestrator && uv run python scripts/generate_dev_keys.py
